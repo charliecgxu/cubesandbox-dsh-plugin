@@ -1,0 +1,3207 @@
+diff --git a/examples/headless-agent/cubesandbox.web.cordis.yml b/examples/headless-agent/cubesandbox.web.cordis.yml
+new file mode 100644
+index 0000000000..3f37cb9b1b
+--- /dev/null
++++ b/examples/headless-agent/cubesandbox.web.cordis.yml
+@@ -0,0 +1,85 @@
++# Full-sandbox Web overlay: place the browser agent's filesystem AND process
++# substrate in one CubeSandbox sandbox. Apply on top of the `web` profile:
++#
++#   pnpm dsh web --patch ~/cubesandbox.web.patch.yml --port 8080
++#
++# Composition order: dsh-base -> dsh-web-app -> profile web.cordis.yml -> THIS.
++# A patch replaces a targeted row's whole `config`, and rows here match base
++# rows by id.
++#
++# One-world invariant: cubesandbox.cwd, sandbox-policy.workspaceRoot, and every
++# tool's working directory must name the same remote path. cubesandbox.cwd is
++# created inside the sandbox at open; the others must agree or tool calls target
++# a path that does not exist remotely.
++#
++# Why danger-full-access is REQUIRED, not just convenient: base mounts the
++# `bash-sandbox`/`pwsh-sandbox` executors, whose confine step prepends a LOCAL
++# process-isolation runner (landlock/bwrap) to the argv. That prefix is
++# meaningless inside the remote sandbox. `danger-full-access` is the one mode
++# where SandboxBashExecutor SKIPS confine() and hands the bare argv straight to
++# ctx.subprocess (see packages/shell/bash-sandbox/src/index.ts:91-94,119), so
++# the command runs cleanly in CubeSandbox. It also disables write approval,
++# which suits the ephemeral-sandbox verification loop.
++
++# ── filesystem seam: local -> CubeSandbox ───────────────────────────────────
++# fs-sandbox (SandboxedFileSystem) owns ctx.fs on the local disk; disable it so
++# fs-cubesandbox becomes the sole FileSystem provider.
++- id: fs-sandbox
++  name: '@deepseek-ai/dsh-fs-sandbox'
++  disabled: true
++
++# ── subprocess seam: local -> CubeSandbox ───────────────────────────────────
++# subprocess-local and subprocess-cubesandbox both register as ctx.subprocess;
++# bash-sandbox/tool-fs-search resolve that service by name, so swapping the
++# provider is transparent to every consumer.
++- id: subprocess
++  name: '@deepseek-ai/dsh-subprocess-local'
++  disabled: true
++
++# ── the CubeSandbox owner + its two seam adapters ───────────────────────────
++- insert:
++    - id: cubesandbox
++      name: '@deepseek-ai/dsh-cubesandbox'
++      config:
++        # Created inside the sandbox at open; templateId/apiUrl fall back to
++        # CUBE_TEMPLATE_ID / CUBE_API_URL from the environment.
++        cwd: /home/user/workspace
++        timeoutMs: 300000
++
++    - id: fs-cubesandbox
++      name: '@deepseek-ai/dsh-fs-cubesandbox'
++
++    - id: subprocess-cubesandbox
++      name: '@deepseek-ai/dsh-subprocess-cubesandbox'
++
++# ── policy: bypass local confine + write approval, align the workspace root ──
++- id: sandbox-policy
++  name: '@deepseek-ai/dsh-sandbox-policy'
++  config:
++    mode: danger-full-access
++    workspaceRoot: /home/user/workspace
++
++# ── permission presets: pin the default so the service does not reject ───────
++# The web profile mounts dsh-permission-presets. On boot it back-matches the
++# composed sandbox default (now danger-full-access) + approval default against
++# the preset table; with sandbox=danger-full-access but approval still `ask`
++# (the web default), the pair matches NO preset and the service throws
++# "match no preset; configure defaultPreset explicitly"
++# (packages/interaction/permission-presets/src/index.ts:195-199).
++# Pinning defaultPreset resolves it directly. A patch replaces the whole
++# `config`, so the base preset table is restated verbatim to avoid dropping
++# `read-only` (base/cordis.patch.yml:193-205).
++- id: permission
++  name: '@deepseek-ai/dsh-permission-presets'
++  config:
++    defaultPreset: danger-full-access
++    presets:
++      read-only:
++        sandbox: read-only
++        approval: ask
++      workspace-write:
++        sandbox: workspace-write
++        approval: ask
++      danger-full-access:
++        sandbox: danger-full-access
++        approval: never
+diff --git a/examples/headless-agent/tests/cubesandbox/cubesandbox/bin.ts b/examples/headless-agent/tests/cubesandbox/cubesandbox/bin.ts
+new file mode 100644
+index 0000000000..67292ef367
+--- /dev/null
++++ b/examples/headless-agent/tests/cubesandbox/cubesandbox/bin.ts
+@@ -0,0 +1,65 @@
++import { resolve } from 'node:path'
++import { boot } from '@deepseek-ai/dsh-app-boot'
++import type {} from '@deepseek-ai/dsh-subprocess'
++import type {} from '@deepseek-ai/dsh-cubesandbox'
++import type {} from '@deepseek-ai/dsh-fs-cubesandbox'
++import type {} from '@deepseek-ai/dsh-subprocess-cubesandbox'
++
++const configPath = process.argv[2]
++if (configPath === undefined) throw new Error('usage: bin.ts <cordis.yml>')
++
++const ctx = await boot('cubesandbox-composition', resolve(configPath))
++try {
++  const sandbox = await ctx.cubesandbox.getSandbox()
++
++  const target = await ctx.fs.resolve('verify-from-fs.txt')
++  const written = await ctx.fs.writeText(target, 'written-by-fs\n', { kind: 'createIfAbsent' })
++  const observed = await ctx.fs.stat(target)
++  if (observed === undefined) {
++    throw new Error('CubeSandbox FS stat returned undefined after a successful write')
++  }
++  if (observed.version !== written.version) {
++    throw new Error(`CubeSandbox FS dropped its version: ${JSON.stringify({ written, observed })}`)
++  }
++  await ctx.fs.editText(
++    target,
++    { oldString: 'written-by-fs', newString: 'versioned-by-fs', replaceAll: false },
++    { version: observed.version },
++  )
++  const fsRead = await ctx.fs.readText(target)
++  const list = await ctx.fs.listDir(await ctx.fs.resolve('.'))
++
++  // Baseline: read the file back through the SDK directly.
++  const remoteCat = await sandbox.commands.run(`cat -- ${ctx.cubesandbox.cwd}/verify-from-fs.txt`)
++
++  // Subprocess seam: resolve `cat` on PATH, then spawn it in collect mode and
++  // read its stdout back through the offset reader after exit. This exercises
++  // resolveExecutable + spawn + collected output + the exit outcome.
++  const catPath = await ctx.subprocess.resolveExecutable('cat')
++  const filePath = `${ctx.cubesandbox.cwd}/verify-from-fs.txt`
++  const handle = ctx.subprocess.spawn({
++    argv: [catPath, filePath],
++    cwd: ctx.cubesandbox.cwd,
++    stdio: {
++      stdin: 'ignore',
++      stdout: { maxBytes: 64 * 1024 },
++      stderr: { maxBytes: 64 * 1024 },
++    },
++    graceMs: 5_000,
++  })
++  const outcome = await handle.done
++  const subprocessCat = handle.collected.stdout?.readFrom(0).text ?? ''
++
++  process.stdout.write(JSON.stringify({
++    sandboxId: sandbox.sandboxId,
++    fsRead,
++    remoteCat: remoteCat.stdout,
++    remoteExitCode: remoteCat.exitCode,
++    subprocessCat,
++    subprocessExitCode: outcome.exitCode,
++    subprocessPid: handle.pid,
++    entries: list.map(entry => entry.name),
++  }) + '\n')
++} finally {
++  await ctx.fiber.dispose()
++}
+diff --git a/examples/headless-agent/tests/cubesandbox/cubesandbox/cordis.yml b/examples/headless-agent/tests/cubesandbox/cubesandbox/cordis.yml
+new file mode 100644
+index 0000000000..0a7da5e98b
+--- /dev/null
++++ b/examples/headless-agent/tests/cubesandbox/cubesandbox/cordis.yml
+@@ -0,0 +1,10 @@
++- id: cubesandbox
++  name: '@deepseek-ai/dsh-cubesandbox'
++  config:
++    timeoutMs: 180000
++
++- id: fs-cubesandbox
++  name: '@deepseek-ai/dsh-fs-cubesandbox'
++
++- id: subprocess-cubesandbox
++  name: '@deepseek-ai/dsh-subprocess-cubesandbox'
+diff --git a/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/bin.ts b/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/bin.ts
+new file mode 100644
+index 0000000000..8100fce159
+--- /dev/null
++++ b/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/bin.ts
+@@ -0,0 +1,41 @@
++import { resolve } from 'node:path'
++import { boot } from '@deepseek-ai/dsh-app-boot'
++import type {} from '@deepseek-ai/dsh-cubesandbox'
++import type {} from '@deepseek-ai/dsh-fs-cubesandbox'
++
++const configPath = process.argv[2]
++if (configPath === undefined) throw new Error('usage: bin.ts <cordis.yml>')
++
++const ctx = await boot('cubesandbox-composition', resolve(configPath))
++try {
++  const sandbox = await ctx.cubesandbox.getSandbox()
++
++  const target = await ctx.fs.resolve('verify-from-fs.txt')
++  const written = await ctx.fs.writeText(target, 'written-by-fs\n', { kind: 'createIfAbsent' })
++  const observed = await ctx.fs.stat(target)
++  if (observed === undefined) {
++    throw new Error('CubeSandbox FS stat returned undefined after a successful write')
++  }
++  if (observed.version !== written.version) {
++    throw new Error(`CubeSandbox FS dropped its version: ${JSON.stringify({ written, observed })}`)
++  }
++  await ctx.fs.editText(
++    target,
++    { oldString: 'written-by-fs', newString: 'versioned-by-fs', replaceAll: false },
++    { version: observed.version },
++  )
++  const fsRead = await ctx.fs.readText(target)
++  const list = await ctx.fs.listDir(await ctx.fs.resolve('.'))
++
++  const remoteCat = await sandbox.commands.run(`cat -- ${ctx.cubesandbox.cwd}/verify-from-fs.txt`)
++
++  process.stdout.write(JSON.stringify({
++    sandboxId: sandbox.sandboxId,
++    fsRead,
++    remoteCat: remoteCat.stdout,
++    remoteExitCode: remoteCat.exitCode,
++    entries: list.map(entry => entry.name),
++  }) + '\n')
++} finally {
++  await ctx.fiber.dispose()
++}
+diff --git a/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/cordis.yml b/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/cordis.yml
+new file mode 100644
+index 0000000000..19f0edb08c
+--- /dev/null
++++ b/examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/cordis.yml
+@@ -0,0 +1,7 @@
++- id: cubesandbox
++  name: '@deepseek-ai/dsh-cubesandbox'
++  config:
++    timeoutMs: 180000
++
++- id: fs-cubesandbox
++  name: '@deepseek-ai/dsh-fs-cubesandbox'
+diff --git a/packages/cubesandbox/README.md b/packages/cubesandbox/README.md
+new file mode 100644
+index 0000000000..8741ffcf64
+--- /dev/null
++++ b/packages/cubesandbox/README.md
+@@ -0,0 +1,58 @@
++# CubeSandbox providers
++
++把 [CubeSandbox](https://github.com/TencentCloud/CubeSandbox) 沙箱接入 DeepSeek Harness 的插件家族，对标 `packages/e2b` 的 provider 结构：
++
++| Package | Seam | 说明 |
++| --- | --- | --- |
++| [`@deepseek-ai/dsh-cubesandbox`](./cubesandbox) | `ctx.cubesandbox` | 共享的 CubeSandbox 沙箱生命周期 owner |
++| [`@deepseek-ai/dsh-fs-cubesandbox`](./fs-cubesandbox) | `ctx.fs` | `FileSystem` 抽象实现，文件操作落在远程沙箱内 |
++
++## 快速开始
++
++> `@cubesandbox/sdk` 尚未发布到 npm，本插件暂以 `file:` 协议引用本地构建产物。
++
++1. 构建本地 SDK（只需一次）：
++
++   ```sh
++   cd ../CubeSandbox/sdk/node   # 你的 CubeSandbox 克隆路径
++   npm install
++   npm run build
++   ```
++
++2. 安装依赖。`packages/cubesandbox/cubesandbox/package.json` 已声明
++   `"@cubesandbox/sdk": "file:../../../../CubeSandbox/sdk/node"`：
++
++   ```sh
++   cd ../../deepseek-harness
++   pnpm install
++   ```
++
++   待 SDK 发布到 npm 后，把该依赖改回 `"@cubesandbox/sdk": "^0.3.0"` 并 `pnpm add -w`。
++
++3. 准备一个 CubeSandbox 部署，设置 `CUBE_API_URL` 和 `CUBE_TEMPLATE_ID`
++   （或直接通过插件 Config 传入）。
++
++4. 在 preset 中加载这两个插件替代 E2B 家族：
++
++   ```ts
++   import { CubeSandboxRuntime } from '@deepseek-ai/dsh-cubesandbox'
++   import { CubeSandboxFileSystem } from '@deepseek-ai/dsh-fs-cubesandbox'
++
++   ctx.plugin(CubeSandboxRuntime, {
++     templateId: process.env.CUBE_TEMPLATE_ID,
++     apiUrl: process.env.CUBE_API_URL,
++     cwd: '/home/user/workspace',
++     timeoutMs: 300_000,
++   })
++   ctx.plugin(CubeSandboxFileSystem)
++   ```
++
++## 与 E2B 的差异（CubeSandbox SDK 能力边界）
++
++- `files.read` 只返回 UTF-8 文本，二进制读取经 `base64` 命令回传（`readBytes`）。
++- `files.stat/list` 返回宽松的 `FileEntry`（无 mtime/mode/metadata），因此文件版本退化为
++  path/type/size 的哈希；同尺寸内容变更不会触发 stale 检测。
++- `files.*`/`commands.run` 不接受 `AbortSignal`，中止只在操作边界生效。
++- **subprocess 尚未接入**：CubeSandbox 的 `commands.run` 是一次性 collect（无 background、
++  无流式 stdin/stdout），无法满足 `SubprocessRuntime` 的 pipe/inherit 契约。待 SDK 提供
++  background command 能力后可补 `@deepseek-ai/dsh-subprocess-cubesandbox`。
+diff --git a/packages/cubesandbox/cubesandbox/README.md b/packages/cubesandbox/cubesandbox/README.md
+new file mode 100644
+index 0000000000..2c4309754e
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/README.md
+@@ -0,0 +1,23 @@
++# @deepseek-ai/dsh-cubesandbox
++
++共享的 CubeSandbox 沙箱生命周期 owner，向 `ctx.cubesandbox` 注册一个懒创建的 SDK handle。
++
++## Config
++
++| Field | 默认 | 说明 |
++| --- | --- | --- |
++| `templateId` | `CUBE_TEMPLATE_ID` | 沙箱模板 id |
++| `apiUrl` | `CUBE_API_URL` | CubeSandbox 控制面地址 |
++| `cwd` | `/home/user/workspace` | 远程共享工作目录（自动创建） |
++| `timeoutMs` | `300000` | 沙箱存活时长（到期删除） |
++| `requestTimeoutMs` | SDK 默认 | 控制面请求超时 |
++
++```ts
++ctx.plugin(CubeSandboxRuntime, {
++  templateId: process.env.CUBE_TEMPLATE_ID,
++  apiUrl: process.env.CUBE_API_URL,
++})
++```
++
++插件构造即开始创建沙箱；provider adapter 通过 `ctx.cubesandbox.getSandbox()` 等待同一个
++handle。`ctx.effect` 在插件销毁时 `kill()` 沙箱。
+diff --git a/packages/cubesandbox/cubesandbox/package.json b/packages/cubesandbox/cubesandbox/package.json
+new file mode 100644
+index 0000000000..cf5c097e7c
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/package.json
+@@ -0,0 +1,47 @@
++{
++  "name": "@deepseek-ai/dsh-cubesandbox",
++  "description": "Shared CubeSandbox sandbox lifecycle for DeepSeek Harness provider adapters",
++  "version": "0.1.0",
++  "publishConfig": {
++    "access": "public"
++  },
++  "repository": {
++    "type": "git",
++    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
++    "directory": "packages/cubesandbox/cubesandbox"
++  },
++  "type": "module",
++  "main": "lib/index.js",
++  "types": "lib/types/index.d.ts",
++  "exports": {
++    ".": {
++      "types": "./lib/types/index.d.ts",
++      "default": "./lib/index.js"
++    },
++    "./invariant": {
++      "types": "./lib/types/invariant.d.ts",
++      "default": "./lib/invariant.js"
++    },
++    "./src/*": "./src/*",
++    "./package.json": "./package.json"
++  },
++  "files": [
++    "lib/index.js",
++    "lib/invariant.js",
++    "lib/types/**/*.d.ts"
++  ],
++  "license": "MIT",
++  "peerDependencies": {
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  },
++  "dependencies": {
++    "@cubesandbox/sdk": "file:../../../../CubeSandbox/sdk/node",
++    "@deepseek-ai/schemastery": "workspace:^"
++  },
++  "devDependencies": {
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/dsh-loader-smoke": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  }
++}
+diff --git a/packages/cubesandbox/cubesandbox/src/index.ts b/packages/cubesandbox/cubesandbox/src/index.ts
+new file mode 100644
+index 0000000000..2fba597cae
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/src/index.ts
+@@ -0,0 +1,199 @@
++/**
++ * Shared ownership of one CubeSandbox sandbox. Capability adapters await the
++ * same SDK handle, so filesystem and process operations inhabit one remote
++ * Linux world.
++ *
++ * CubeSandbox's `@cubesandbox/sdk` is API-compatible with the E2B SDK on the
++ * surface (Sandbox / files / commands / pty), which lets this owner mirror
++ * `@deepseek-ai/dsh-e2b` while pointing the SDK at a CubeSandbox deployment.
++ * @module @deepseek-ai/dsh-cubesandbox
++ */
++
++import { randomUUID } from 'node:crypto'
++import { posix } from 'node:path'
++import { Context, Service } from '@deepseek-ai/cordis'
++import z from '@deepseek-ai/schemastery'
++import { Sandbox, SandboxNotFoundError } from '@cubesandbox/sdk'
++
++export { Sandbox, SandboxNotFoundError, FilesystemNotFoundError } from '@cubesandbox/sdk'
++export type { CommandResult, FileEntry, PtyHandle } from '@cubesandbox/sdk'
++
++/**
++ * Quote one opaque argument for the SDK's unavoidable `/bin/bash -l -c` layer.
++ * @param value - Exact argument value to preserve.
++ * @returns A single shell word with no interpolation.
++ */
++export function quoteCubeShellArg(value: string): string {
++  return `'${value.replaceAll('\'', "'\"'\"'")}'`
++}
++
++/**
++ * Isolate CubeSandbox's hard-coded login shell behind a fresh randomized home
++ * path, mirroring {@link @deepseek-ai/dsh-e2b!e2bControlEnvs}.
++ * @param overrides - Additional environment entries for the internal command.
++ * @returns A fresh mutable map that the SDK may extend.
++ */
++export function cubeControlEnvs(
++  overrides: Readonly<Record<string, string>> = {},
++): Record<string, string> {
++  return { ...overrides, HOME: `/.dsh-cube-control-${randomUUID()}` }
++}
++
++/** Configuration for the shared CubeSandbox sandbox owner. */
++export interface Config {
++  /** Sandbox template id; omission reads `CUBE_TEMPLATE_ID`. */
++  templateId?: string
++  /** CubeSandbox API base URL; omission reads `CUBE_API_URL`. */
++  apiUrl?: string
++  /** Shared remote working directory, created before adapters receive the sandbox. */
++  cwd?: string
++  /** Sandbox lifetime in milliseconds; expiry deletes the sandbox. */
++  timeoutMs?: number
++  /** HTTP request timeout in milliseconds for SDK control-plane calls. */
++  requestTimeoutMs?: number
++}
++
++interface ResolvedConfig {
++  templateId: string
++  apiUrl: string | undefined
++  cwd: string
++  timeoutMs: number
++  requestTimeoutMs: number | undefined
++}
++
++interface SchemaResolvedConfig extends Config {
++  cwd: string
++  timeoutMs: number
++}
++
++declare module '@deepseek-ai/cordis' {
++  interface Context {
++    cubesandbox: CubeSandboxRuntime
++  }
++}
++
++/**
++ * Creates one lazily consumable CubeSandbox SDK handle and deletes the sandbox
++ * at timeout or disposal. Creation begins at plugin construction; adapters
++ * await {@link getSandbox} before their first operation.
++ */
++export class CubeSandboxRuntime extends Service {
++  static Config: z<Config> = z.object({
++    templateId: z.string(),
++    apiUrl: z.string(),
++    cwd: z.string().default('/home/user/workspace'),
++    timeoutMs: z.number().default(300_000),
++    requestTimeoutMs: z.number(),
++  })
++
++  /** Validated remote working directory shared by provider adapters. */
++  readonly cwd: string
++  /** Remote directory reserved for adapter-owned process and terminal state. */
++  readonly runtimeRoot: string
++
++  private readonly config: ResolvedConfig
++  private readonly ready: Promise<Sandbox>
++  private disposed = false
++
++  constructor(ctx: Context, config: Config) {
++    super(ctx, 'cubesandbox')
++    // Schemastery fills defaulted fields before construction; the type does not encode that step.
++    const resolved = config as SchemaResolvedConfig
++    const templateId = config.templateId ?? process.env.CUBE_TEMPLATE_ID
++    this.config = {
++      templateId: templateId ?? '',
++      apiUrl: config.apiUrl ?? process.env.CUBE_API_URL,
++      cwd: resolved.cwd,
++      timeoutMs: resolved.timeoutMs,
++      requestTimeoutMs: config.requestTimeoutMs,
++    }
++    this.validate()
++    this.cwd = this.config.cwd
++    this.runtimeRoot = posix.join(this.cwd, '.dsh-cubesandbox')
++    this.ready = this.open()
++    // Keep a failed eager connection observed; getSandbox() still returns the error.
++    void this.ready.catch(() => {})
++
++    ctx.effect(() => async () => {
++      this.disposed = true
++      let sandbox: Sandbox
++      try {
++        sandbox = await this.ready
++      } catch (_sandboxSetupFailure) {
++        // open() either acquired no sandbox or already made its one rollback attempt.
++        return
++      }
++      try {
++        await sandbox.kill()
++      } catch (error: unknown) {
++        if (!(error instanceof SandboxNotFoundError)) throw error
++      }
++    }, 'cubesandbox sandbox teardown')
++  }
++
++  /**
++   * Return the shared live SDK handle.
++   * @returns the created sandbox after the configured cwd exists.
++   * @throws when CubeSandbox rejects creation or the service is disposing.
++   */
++  async getSandbox(): Promise<Sandbox> {
++    if (this.disposed) throw new Error('CubeSandbox sandbox service is disposing')
++    const sandbox = await this.ready
++    // Disposal can race the awaited sandbox readiness despite the synchronous precheck.
++    // oxlint-disable-next-line typescript/no-unnecessary-condition -- Awaiting readiness yields to disposal.
++    if (this.disposed) throw new Error('CubeSandbox sandbox service is disposing')
++    return sandbox
++  }
++
++  private validate(): void {
++    if (this.config.templateId.length === 0) {
++      throw new Error('dsh-cubesandbox: configure templateId or set CUBE_TEMPLATE_ID')
++    }
++    if (!posix.isAbsolute(this.config.cwd)) {
++      throw new Error(`dsh-cubesandbox: cwd must be an absolute Linux path: ${this.config.cwd}`)
++    }
++    if (!Number.isFinite(this.config.timeoutMs) || this.config.timeoutMs <= 0) {
++      throw new Error('dsh-cubesandbox: timeoutMs must be a positive finite number')
++    }
++  }
++
++  private async open(): Promise<Sandbox> {
++    const sandbox = await Sandbox.create({
++      template: this.config.templateId,
++      timeout: Math.max(1, Math.round(this.config.timeoutMs / 1000)),
++      ...(this.config.apiUrl !== undefined ? { apiUrl: this.config.apiUrl } : {}),
++      ...(this.config.requestTimeoutMs !== undefined ? { requestTimeoutMs: this.config.requestTimeoutMs } : {}),
++    })
++    try {
++      await this.ensureDir(sandbox, this.cwd)
++      await this.ensureDir(sandbox, this.runtimeRoot)
++      const runtimeRoot = await sandbox.files.stat(this.runtimeRoot)
++      const type = String(runtimeRoot.type ?? '').toLowerCase()
++      if (!type.includes('dir')) {
++        throw new Error(`dsh-cubesandbox: runtime root must be a real directory: ${this.runtimeRoot}`)
++      }
++      const { exitCode } = await sandbox.commands.run(
++        `chmod 700 -- ${quoteCubeShellArg(this.runtimeRoot)}`,
++        { envs: cubeControlEnvs() },
++      )
++      if (exitCode !== 0) {
++        throw new Error(`dsh-cubesandbox: chmod 700 failed with exit ${exitCode}`)
++      }
++      return sandbox
++    } catch (error: unknown) {
++      try {
++        await sandbox.kill()
++      } catch (_sandboxSetupRollbackFailure) {
++        // Best-effort rollback; the sandbox expiry is the final guarantee.
++      }
++      throw error
++    }
++  }
++
++  private async ensureDir(sandbox: Sandbox, path: string): Promise<void> {
++    if (await sandbox.files.exists(path)) return
++    await sandbox.files.makeDir(path)
++  }
++}
++
++export default CubeSandboxRuntime
+diff --git a/packages/cubesandbox/cubesandbox/src/invariant.ts b/packages/cubesandbox/cubesandbox/src/invariant.ts
+new file mode 100644
+index 0000000000..10ab6d1ae2
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/src/invariant.ts
+@@ -0,0 +1,30 @@
++/**
++ * Package-owned invariant companion for `@deepseek-ai/dsh-cubesandbox`.
++ * @module @deepseek-ai/dsh-cubesandbox/invariant
++ */
++
++/* jscpd:ignore-start */
++import type { Context } from '@deepseek-ai/cordis'
++import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
++
++const PACKAGE_NAME = '@deepseek-ai/dsh-cubesandbox'
++
++/** Cordis companion plugin name. */
++export const name = 'cubesandbox-invariant'
++/** Service required before the companion can reserve package ownership. */
++export const inject = ['invariants']
++
++/**
++ * No runtime invariant: sandbox creation and teardown have one SDK promise and
++ * no independent event or mutable-data relationship to cross-check.
++ */
++const install: InvariantInstaller = () => {}
++
++/**
++ * Register this package's invariant companion.
++ * @param ctx - Cordis context carrying the invariant service.
++ * @returns the installed registration's disposer after setup succeeds.
++ */
++export const apply = (ctx: Context): Promise<() => void> =>
++  Promise.resolve(ctx.invariants.register(PACKAGE_NAME, install))
++/* jscpd:ignore-end */
+diff --git a/packages/cubesandbox/cubesandbox/tests/composition.e2e.ts b/packages/cubesandbox/cubesandbox/tests/composition.e2e.ts
+new file mode 100644
+index 0000000000..ad7bf8bb4e
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/tests/composition.e2e.ts
+@@ -0,0 +1,52 @@
++import { access } from 'node:fs/promises'
++import { join } from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { describe, expect, it } from 'vitest'
++import { runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
++
++const fixtureRoot = fileURLToPath(new URL('../../../../examples/headless-agent/tests/fixtures/cubesandbox/cubesandbox/', import.meta.url))
++const binScript = join(fixtureRoot, 'bin.ts')
++const configPath = join(fixtureRoot, 'cordis.yml')
++const tsconfigPath = fileURLToPath(new URL('../../../../tsconfig.json', import.meta.url))
++
++describe.skipIf(!process.env.CUBE_TEMPLATE_ID)('CubeSandbox live Loader composition', () => {
++  it('writes/edits/reads via the filesystem seam and runs a command via the subprocess seam inside one sandbox', async () => {
++    const { stdout, stderr } = await runLoaderSmoke({
++      label: 'CubeSandbox composition',
++      tempDirPrefix: 'dsh-cubesandbox-composition-',
++      binScript,
++      libBinScript: binScript,
++      configPath,
++      tsconfigPath,
++      env: {
++        NODE_OPTIONS: [process.env.NODE_OPTIONS, '--disable-warning=ExperimentalWarning'].filter(Boolean).join(' '),
++      },
++      processTimeoutMs: 180_000,
++      inspect: async (cwd) => {
++        await expect(access(join(cwd, 'verify-from-fs.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
++      },
++    })
++
++    expect(stderr).toBe('')
++    const output = JSON.parse(stdout) as {
++      sandboxId: string
++      fsRead: string
++      remoteCat: string
++      remoteExitCode: number
++      subprocessCat: string
++      subprocessExitCode: number | null
++      subprocessPid: number
++      entries: string[]
++    }
++    expect(output).toMatchObject({
++      fsRead: 'versioned-by-fs\n',
++      remoteCat: 'versioned-by-fs\n',
++      remoteExitCode: 0,
++      subprocessCat: 'versioned-by-fs\n',
++      subprocessExitCode: 0,
++    })
++    expect(output.entries).toContain('verify-from-fs.txt')
++    expect(output.sandboxId).not.toBe('')
++    expect(output.subprocessPid).toBeGreaterThan(0)
++  }, 195_000)
++})
+diff --git a/packages/cubesandbox/cubesandbox/tsconfig.json b/packages/cubesandbox/cubesandbox/tsconfig.json
+new file mode 100644
+index 0000000000..1d7a70a5b1
+--- /dev/null
++++ b/packages/cubesandbox/cubesandbox/tsconfig.json
+@@ -0,0 +1,22 @@
++{
++  "extends": "../../../tsconfig.base.json",
++  "compilerOptions": {
++    "rootDir": "src",
++    "outDir": "lib/types"
++  },
++  "include": ["src"],
++  "references": [
++    {
++      "path": "../../../vendor/cosmokit"
++    },
++    {
++      "path": "../../../vendor/cordis"
++    },
++    {
++      "path": "../../../vendor/schemastery"
++    },
++    {
++      "path": "../../runtime-diagnostics/invariants"
++    }
++  ]
++}
+diff --git a/packages/cubesandbox/fs-cubesandbox/README.md b/packages/cubesandbox/fs-cubesandbox/README.md
+new file mode 100644
+index 0000000000..6250862123
+--- /dev/null
++++ b/packages/cubesandbox/fs-cubesandbox/README.md
+@@ -0,0 +1,18 @@
++# @deepseek-ai/dsh-fs-cubesandbox
++
++`FileSystem` 抽象在 CubeSandbox 沙箱内的实现，向 `ctx.fs` 注册。依赖
++`@deepseek-ai/dsh-cubesandbox` 提供的 `ctx.cubesandbox`。
++
++## 已知限制
++
++- **版本弱化**：CubeSandbox 的 `stat` 不返回 mtime/mode/metadata，`FsVersion` 退化为
++  `path + type + size` 的哈希；同尺寸内容变更不会被 stale guard 检测到。
++- **二进制读取**：`files.read` 仅返回 UTF-8 文本，`readBytes` 通过 `base64` 命令回传原始字节。
++- **无流式读取**：`streamText` 一次性读取后单块产出。
++- **无中止传播**：SDK 方法不接收 `AbortSignal`，取消只在操作边界检查。
++
++## 使用
++
++```ts
++ctx.plugin(CubeSandboxFileSystem)
++```
+diff --git a/packages/cubesandbox/fs-cubesandbox/package.json b/packages/cubesandbox/fs-cubesandbox/package.json
+new file mode 100644
+index 0000000000..19b2780b02
+--- /dev/null
++++ b/packages/cubesandbox/fs-cubesandbox/package.json
+@@ -0,0 +1,46 @@
++{
++  "name": "@deepseek-ai/dsh-fs-cubesandbox",
++  "description": "CubeSandbox filesystem implementation for DeepSeek Harness",
++  "version": "0.1.0",
++  "publishConfig": {
++    "access": "public"
++  },
++  "repository": {
++    "type": "git",
++    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
++    "directory": "packages/cubesandbox/fs-cubesandbox"
++  },
++  "type": "module",
++  "main": "lib/index.js",
++  "types": "lib/types/index.d.ts",
++  "exports": {
++    ".": {
++      "types": "./lib/types/index.d.ts",
++      "default": "./lib/index.js"
++    },
++    "./invariant": {
++      "types": "./lib/types/invariant.d.ts",
++      "default": "./lib/invariant.js"
++    },
++    "./src/*": "./src/*",
++    "./package.json": "./package.json"
++  },
++  "files": [
++    "lib/index.js",
++    "lib/invariant.js",
++    "lib/types/**/*.d.ts"
++  ],
++  "license": "MIT",
++  "peerDependencies": {
++    "@deepseek-ai/dsh-cubesandbox": "workspace:^",
++    "@deepseek-ai/dsh-fs": "workspace:^",
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  },
++  "devDependencies": {
++    "@deepseek-ai/dsh-cubesandbox": "workspace:^",
++    "@deepseek-ai/dsh-fs": "workspace:^",
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  }
++}
+diff --git a/packages/cubesandbox/fs-cubesandbox/src/index.ts b/packages/cubesandbox/fs-cubesandbox/src/index.ts
+new file mode 100644
+index 0000000000..0ab8bdb7bb
+--- /dev/null
++++ b/packages/cubesandbox/fs-cubesandbox/src/index.ts
+@@ -0,0 +1,512 @@
++/**
++ * CubeSandbox provider for the filesystem capability seam. Paths, contents, and
++ * atomic staging files remain inside the shared remote sandbox.
++ *
++ * CubeSandbox's SDK is E2B-shaped but narrower: `files.read` returns decoded
++ * text (not raw bytes), `files.stat`/`files.list`/`files.makeDir` return a
++ * loosely-typed `FileEntry` without mode/mtime/symlink metadata, and `files`
++ * commands reject `AbortSignal`. Binary reads therefore flow through a
++ * `base64` transport, and versions degrade to path/type/size facts.
++ * @module @deepseek-ai/dsh-fs-cubesandbox
++ */
++
++import { createHash, randomUUID } from 'node:crypto'
++import { Buffer } from 'node:buffer'
++import { posix } from 'node:path'
++import { FileSystem, FsError, FsTargetKey, FsVersion } from '@deepseek-ai/dsh-fs'
++import type {
++  FsDirEntry,
++  FsEditOutcome,
++  FsEditRequest,
++  FsInfo,
++  FsPathInfo,
++  FsTarget,
++  FsWriteIntent,
++  FsWriteOutcome,
++} from '@deepseek-ai/dsh-fs'
++import {
++  cubeControlEnvs,
++  FilesystemNotFoundError,
++  quoteCubeShellArg,
++} from '@deepseek-ai/dsh-cubesandbox'
++import type { FileEntry, Sandbox } from '@deepseek-ai/dsh-cubesandbox'
++
++const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
++
++function assertNotAborted(signal: AbortSignal | undefined, operation: string): void {
++  if (signal?.aborted === true) throw new FsError(`${operation} aborted`, 'FS_ABORTED')
++}
++
++function normalizeLineEndings(value: string): string {
++  return value.replaceAll('\r\n', '\n')
++}
++
++function detectsCrlf(value: string): boolean {
++  const sample = value.slice(0, 4096)
++  const crlf = sample.split('\r\n').length - 1
++  const lf = sample.split('\n').length - 1 - crlf
++  return crlf > lf
++}
++
++function restoreLineEndings(value: string, crlf: boolean): string {
++  return crlf ? normalizeLineEndings(value).replaceAll('\n', '\r\n') : value
++}
++
++/** The SDK already UTF-8-decodes; only NUL bytes reliably flag binary content. */
++function decodeTextString(text: string, displayPath: string): string {
++  if (text.includes('\0')) {
++    throw new FsError(`cannot read "${displayPath}": binary file`, 'FS_NOT_TEXT')
++  }
++  return text
++}
++
++function decodeCanonicalPath(encoded: string): string {
++  if (encoded.length === 0 || !BASE64.test(encoded)) {
++    throw new Error('fs-cubesandbox: canonical path transport returned invalid base64')
++  }
++  const framed = Buffer.from(encoded, 'base64')
++  if (framed.toString('base64') !== encoded
++    || framed.length < 2
++    || framed.at(-1) !== 0
++    || framed.subarray(0, -1).includes(0)) {
++    throw new Error('fs-cubesandbox: canonical path transport returned invalid NUL framing')
++  }
++  let path: string
++  try {
++    path = new TextDecoder('utf-8', { fatal: true }).decode(framed.subarray(0, -1))
++  } catch (error: unknown) {
++    throw new Error('fs-cubesandbox: canonical path is not valid UTF-8', { cause: error })
++  }
++  if (!posix.isAbsolute(path)) throw new Error('fs-cubesandbox: canonical path is not absolute')
++  return path
++}
++
++/** CubeSandbox filesystem/command calls reject AbortSignal; only boundaries can cancel. */
++function commandOpts(_signal: AbortSignal | undefined): { envs: Record<string, string> } {
++  return { envs: cubeControlEnvs() }
++}
++
++function entryType(entry: FileEntry): FsInfo['type'] {
++  const type = String(entry.type ?? '').toUpperCase()
++  if (type.includes('DIR')) return 'directory'
++  if (type.includes('FILE')) return 'file'
++  return 'other'
++}
++
++function lstatType(entry: FileEntry): FsPathInfo['type'] {
++  const type = String(entry.type ?? '').toUpperCase()
++  if (type.includes('SYMLINK') || type.includes('LINK')) return 'symlink'
++  if (type.includes('DIR')) return 'directory'
++  if (type.includes('FILE')) return 'file'
++  return 'other'
++}
++
++function entrySize(entry: FileEntry): number | undefined {
++  if (entry.size === undefined || entry.size === null) return undefined
++  const value = Number(entry.size)
++  return Number.isFinite(value) ? value : undefined
++}
++
++/**
++ * CubeSandbox exposes no mtime/mode/metadata, so versions collapse to
++ * path/type/size facts. Same-size content edits are not detected as stale.
++ */
++function entryVersion(path: string, entry: FileEntry): ReturnType<typeof FsVersion> {
++  const facts = JSON.stringify([path, entry.type, entry.size, entry.path, entry.name])
++  return FsVersion(`cubesandbox:${createHash('sha256').update(facts).digest('hex')}`)
++}
++
++function mapError(error: unknown, operation: string, displayPath: string, signal?: AbortSignal): FsError {
++  if (error instanceof FsError) return error
++  if (signal?.aborted === true || (error instanceof DOMException && error.name === 'AbortError')) {
++    return new FsError(`${operation} aborted`, 'FS_ABORTED', { cause: error })
++  }
++  if (error instanceof FilesystemNotFoundError) {
++    return new FsError(`cannot ${operation} "${displayPath}": not found`, 'FS_NOT_FOUND', { cause: error })
++  }
++  const message = String(error)
++  if (/permission denied|operation not permitted/i.test(message)) {
++    return new FsError(`cannot ${operation} "${displayPath}": permission denied`, 'FS_PERMISSION_DENIED', { cause: error })
++  }
++  // files.read surfaces 404 as a plain SDK Error rather than FilesystemNotFoundError.
++  if (/failed to read|no such file|not found|does not exist/i.test(message)) {
++    return new FsError(`cannot ${operation} "${displayPath}": not found`, 'FS_NOT_FOUND', { cause: error })
++  }
++  return new FsError(`cannot ${operation} "${displayPath}": ${message}`, 'FS_IO_ERROR', { cause: error })
++}
++
++function literalEdit(content: string, request: FsEditRequest, displayPath: string): string {
++  const oldString = normalizeLineEndings(request.oldString)
++  const newString = normalizeLineEndings(request.newString)
++  if (oldString.length === 0) {
++    throw new FsError(`cannot edit "${displayPath}": old_string must be non-empty`, 'FS_EDIT_NOT_FOUND')
++  }
++  let matches = 0
++  let offset = 0
++  while (true) {
++    const found = content.indexOf(oldString, offset)
++    if (found < 0) break
++    matches += 1
++    offset = found + oldString.length
++  }
++  if (matches === 0) throw new FsError(`cannot edit "${displayPath}": old_string was not found`, 'FS_EDIT_NOT_FOUND')
++  if (!request.replaceAll && matches !== 1) {
++    throw new FsError(`cannot edit "${displayPath}": old_string matched ${matches} times`, 'FS_AMBIGUOUS_EDIT')
++  }
++  return request.replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString)
++}
++
++/** Remote filesystem backend sharing the sandbox owned by `ctx.cubesandbox`. */
++export class CubeSandboxFileSystem extends FileSystem {
++  static inject = ['cubesandbox']
++
++  private readonly locks = new Map<string, Promise<unknown>>()
++
++  override async resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
++    assertNotAborted(opts?.signal, 'resolve')
++    if (path.trim().length === 0) throw new FsError('file_path must be a non-empty string', 'FS_NOT_FOUND')
++    const displayPath = posix.resolve(opts?.cwd ?? this.ctx.cubesandbox.cwd, path)
++    try {
++      const sandbox = await this.ctx.cubesandbox.getSandbox()
++      const targetKey = await this.canonicalPath(sandbox, displayPath, opts?.signal)
++      assertNotAborted(opts?.signal, 'resolve')
++      return { targetKey: FsTargetKey(targetKey), displayPath }
++    } catch (error: unknown) {
++      throw mapError(error, 'resolve', displayPath, opts?.signal)
++    }
++  }
++
++  override processPath(target: FsTarget): string {
++    return String(target.targetKey)
++  }
++
++  override fileUrl(target: FsTarget): string {
++    const path = this.processPath(target)
++    if (!posix.isAbsolute(path)) throw new Error(`fs-cubesandbox: expected an absolute process path: ${JSON.stringify(path)}`)
++    return `file://${path.split('/').map(segment => encodeURIComponent(segment)).join('/')}`
++  }
++
++  override contains(parent: FsTarget, child: FsTarget): boolean {
++    const relative = posix.relative(this.processPath(parent), this.processPath(child))
++    return relative === '' || (relative !== '..' && !relative.startsWith('../') && !posix.isAbsolute(relative))
++  }
++
++  override async stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined> {
++    assertNotAborted(signal, 'stat')
++    const entry = await this.probe(String(target.targetKey), target.displayPath, signal)
++    if (entry === undefined) return undefined
++    const type = entryType(entry)
++    const size = type === 'file' ? entrySize(entry) : undefined
++    return {
++      version: entryVersion(String(target.targetKey), entry),
++      type,
++      ...(size !== undefined ? { size } : {}),
++    }
++  }
++
++  override async lstat(path: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
++    assertNotAborted(signal, 'lstat')
++    if (path.trim().length === 0) throw new FsError('file_path must be a non-empty string', 'FS_NOT_FOUND')
++    const displayPath = posix.resolve(opts?.cwd ?? this.ctx.cubesandbox.cwd, path)
++    const entry = await this.probe(displayPath, displayPath, signal)
++    if (entry === undefined) return undefined
++    const type = lstatType(entry)
++    const size = type === 'file' ? entrySize(entry) : undefined
++    return {
++      version: entryVersion(displayPath, entry),
++      type,
++      ...(size !== undefined ? { size } : {}),
++    }
++  }
++
++  override async readText(target: FsTarget, signal?: AbortSignal): Promise<string> {
++    await this.requireRegular(target, signal)
++    return this.readTextString(target, signal)
++  }
++
++  override async readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
++    const info = await this.requireRegular(target, signal)
++    if (info.size !== undefined && info.size > maxBytes) {
++      throw new FsError(`cannot read "${target.displayPath}": ${info.size} bytes exceeds the ${maxBytes}-byte limit`, 'FS_TOO_LARGE')
++    }
++    const bytes = await this.readRawBytes(String(target.targetKey), target.displayPath, signal)
++    if (bytes.byteLength > maxBytes) {
++      throw new FsError(`cannot read "${target.displayPath}": content exceeds the ${maxBytes}-byte limit`, 'FS_TOO_LARGE')
++    }
++    return bytes
++  }
++
++  override async streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>> {
++    await this.requireRegular(target, signal)
++    const readText = (): Promise<string> => this.readTextString(target, signal)
++    return {
++      async *[Symbol.asyncIterator](): AsyncGenerator<string> {
++        // CubeSandbox offers no streaming read; yield the decoded content once.
++        const text = await readText()
++        if (text.length > 0) yield text
++      },
++    }
++  }
++
++  override async listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
++    const info = await this.stat(target, signal)
++    if (info === undefined) throw new FsError(`cannot list "${target.displayPath}": not found`, 'FS_NOT_FOUND')
++    if (info.type !== 'directory') throw new FsError(`cannot list "${target.displayPath}": not a directory`, 'FS_NOT_DIRECTORY')
++    try {
++      const sandbox = await this.ctx.cubesandbox.getSandbox()
++      const listed = await sandbox.files.list(String(target.targetKey))
++      const entries: FsDirEntry[] = []
++      for (const entry of listed) {
++        const name = String(entry.name ?? '')
++        const displayPath = posix.join(target.displayPath, name)
++        const canonical = typeof entry.path === 'string' ? entry.path : posix.join(String(target.targetKey), name)
++        const resolved = await this.probe(canonical, displayPath, signal)
++        const type = resolved === undefined ? 'other' : entryType(resolved)
++        const size = type === 'file' && resolved !== undefined ? entrySize(resolved) : undefined
++        entries.push({
++          name,
++          type,
++          target: { targetKey: FsTargetKey(canonical), displayPath },
++          ...(resolved !== undefined ? { version: entryVersion(canonical, resolved) } : {}),
++          ...(size !== undefined ? { size } : {}),
++        })
++      }
++      return entries.sort((left, right) => left.name.localeCompare(right.name))
++    } catch (error: unknown) {
++      throw mapError(error, 'list', target.displayPath, signal)
++    }
++  }
++
++  override async writeText(
++    target: FsTarget,
++    content: string,
++    expected?: FsWriteIntent,
++    signal?: AbortSignal,
++  ): Promise<FsWriteOutcome> {
++    return this.withLock(String(target.targetKey), async () => {
++      const existing = await this.probe(String(target.targetKey), target.displayPath, signal)
++      if (existing !== undefined && entryType(existing) !== 'file') {
++        throw new FsError(`cannot write "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
++      }
++      this.checkWriteIntent(existing, expected, target)
++      const before = existing === undefined ? null : await this.readForDiff(target, signal)
++      const version = await this.writeAtomic(
++        target,
++        content,
++        existing,
++        expected?.kind === 'createIfAbsent',
++        signal,
++      )
++      return {
++        operation: existing === undefined ? 'create' : 'update',
++        version,
++        before,
++        after: normalizeLineEndings(content),
++      }
++    })
++  }
++
++  override async editText(
++    target: FsTarget,
++    edit: FsEditRequest,
++    expected?: { version: ReturnType<typeof FsVersion> },
++    signal?: AbortSignal,
++  ): Promise<FsEditOutcome> {
++    return this.withLock(String(target.targetKey), async () => {
++      const existing = await this.probe(String(target.targetKey), target.displayPath, signal)
++      if (existing === undefined) {
++        throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
++      }
++      if (entryType(existing) !== 'file') {
++        throw new FsError(`cannot edit "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
++      }
++      if (expected !== undefined && entryVersion(String(target.targetKey), existing) !== expected.version) {
++        throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
++      }
++      const raw = await this.readForEdit(target, signal)
++      const before = normalizeLineEndings(raw)
++      const after = literalEdit(before, edit, target.displayPath)
++      const storage = restoreLineEndings(after, detectsCrlf(raw))
++      const version = await this.writeAtomic(target, storage, existing, false, signal)
++      return { version, before, after }
++    })
++  }
++
++  private async withLock<T>(targetKey: string, operation: () => Promise<T>): Promise<T> {
++    const prior = this.locks.get(targetKey) ?? Promise.resolve()
++    const run = prior.then(operation, operation)
++    const tail = run.then(() => undefined, () => undefined)
++    this.locks.set(targetKey, tail)
++    try {
++      return await run
++    } finally {
++      if (this.locks.get(targetKey) === tail) this.locks.delete(targetKey)
++    }
++  }
++
++  private async canonicalPath(sandbox: Sandbox, path: string, signal?: AbortSignal): Promise<string> {
++    const result = await sandbox.commands.run(
++      `set -o pipefail; realpath -mz -- ${quoteCubeShellArg(path)} | base64 -w0`,
++      commandOpts(signal),
++    )
++    if (result.exitCode !== 0) {
++      throw new Error(result.stderr || `canonical path command failed with exit ${result.exitCode}`)
++    }
++    return decodeCanonicalPath(result.stdout.trim())
++  }
++
++  private async probe(path: string, displayPath: string, signal?: AbortSignal): Promise<FileEntry | undefined> {
++    assertNotAborted(signal, 'stat')
++    try {
++      const sandbox = await this.ctx.cubesandbox.getSandbox()
++      const entry = await sandbox.files.stat(path)
++      assertNotAborted(signal, 'stat')
++      return entry
++    } catch (error: unknown) {
++      if (error instanceof FilesystemNotFoundError) return undefined
++      throw mapError(error, 'stat', displayPath, signal)
++    }
++  }
++
++  private async requireRegular(target: FsTarget, signal?: AbortSignal): Promise<FsInfo> {
++    const info = await this.stat(target, signal)
++    if (info === undefined) throw new FsError(`cannot read "${target.displayPath}": not found`, 'FS_NOT_FOUND')
++    if (info.type !== 'file') throw new FsError(`cannot read "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
++    return info
++  }
++
++  private checkWriteIntent(existing: FileEntry | undefined, expected: FsWriteIntent | undefined, target: FsTarget): void {
++    if (expected?.kind === 'createIfAbsent' && existing !== undefined) {
++      throw new FsError(`cannot overwrite existing "${target.displayPath}" without reading it first`, 'FS_NOT_OBSERVED')
++    }
++    if (expected?.kind === 'replaceIfVersion') {
++      if (existing === undefined || entryVersion(String(target.targetKey), existing) !== expected.version) {
++        throw new FsError(`cannot write "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
++      }
++    }
++  }
++
++  private async readTextString(target: FsTarget, signal?: AbortSignal): Promise<string> {
++    try {
++      const sandbox = await this.ctx.cubesandbox.getSandbox()
++      const text = await sandbox.files.read(String(target.targetKey))
++      assertNotAborted(signal, 'read')
++      return decodeTextString(text, target.displayPath)
++    } catch (error: unknown) {
++      throw mapError(error, 'read', target.displayPath, signal)
++    }
++  }
++
++  /**
++   * `files.read` returns UTF-8-decoded text, which corrupts binary payloads.
++   * Raw bytes round-trip through base64 inside the sandbox instead.
++   */
++  private async readRawBytes(path: string, displayPath: string, signal?: AbortSignal): Promise<Uint8Array> {
++    try {
++      const sandbox = await this.ctx.cubesandbox.getSandbox()
++      const result = await sandbox.commands.run(
++        `base64 -w0 -- ${quoteCubeShellArg(path)}`,
++        commandOpts(signal),
++      )
++      assertNotAborted(signal, 'read')
++      if (result.exitCode !== 0) {
++        throw new Error(result.stderr || `base64 transport failed with exit ${result.exitCode}`)
++      }
++      const encoded = result.stdout.trim()
++      if (encoded.length === 0) return new Uint8Array()
++      if (!BASE64.test(encoded)) throw new Error('fs-cubesandbox: base64 transport returned invalid payload')
++      return new Uint8Array(Buffer.from(encoded, 'base64'))
++    } catch (error: unknown) {
++      throw mapError(error, 'read', displayPath, signal)
++    }
++  }
++
++  private async readForDiff(target: FsTarget, signal?: AbortSignal): Promise<string | null> {
++    try {
++      const text = await this.readTextString(target, signal)
++      return normalizeLineEndings(text)
++    } catch (error: unknown) {
++      if (error instanceof FsError && error.code === 'FS_NOT_TEXT') return null
++      throw error
++    }
++  }
++
++  private async readForEdit(target: FsTarget, signal?: AbortSignal): Promise<string> {
++    return this.readTextString(target, signal)
++  }
++
++  private async writeAtomic(
++    target: FsTarget,
++    content: string,
++    _existing: FileEntry | undefined,
++    createIfAbsent: boolean,
++    signal?: AbortSignal,
++  ): Promise<ReturnType<typeof FsVersion>> {
++    assertNotAborted(signal, 'write')
++    const sandbox = await this.ctx.cubesandbox.getSandbox()
++    const targetPath = String(target.targetKey)
++    const stagingDirectory = posix.join(posix.dirname(targetPath), `.dsh-${randomUUID()}.tmp`)
++    const temporary = posix.join(stagingDirectory, 'content')
++    let stagingDirectoryCreated = false
++    try {
++      await sandbox.files.makeDir(stagingDirectory)
++      stagingDirectoryCreated = true
++      const chmodDir = await sandbox.commands.run(
++        `chmod 700 -- ${quoteCubeShellArg(stagingDirectory)}`,
++        commandOpts(signal),
++      )
++      if (chmodDir.exitCode !== 0) throw new Error(chmodDir.stderr || `chmod staging directory failed with exit ${chmodDir.exitCode}`)
++      assertNotAborted(signal, 'write')
++      await sandbox.files.write(temporary, content)
++      assertNotAborted(signal, 'write')
++      const chmodFile = await sandbox.commands.run(
++        `chmod 600 -- ${quoteCubeShellArg(temporary)}`,
++        commandOpts(signal),
++      )
++      if (chmodFile.exitCode !== 0) throw new Error(chmodFile.stderr || `chmod temporary file failed with exit ${chmodFile.exitCode}`)
++      assertNotAborted(signal, 'write')
++      let committed: FileEntry
++      if (createIfAbsent) {
++        const staged = await sandbox.files.stat(temporary)
++        assertNotAborted(signal, 'write')
++        const targetArg = quoteCubeShellArg(targetPath)
++        const publication = await sandbox.commands.run(
++          `if ln -T -- ${quoteCubeShellArg(temporary)} ${targetArg}; then printf created; elif test -e ${targetArg} || test -L ${targetArg}; then printf exists; else exit 1; fi`,
++          commandOpts(undefined),
++        )
++        if (publication.exitCode !== 0) {
++          throw new Error(publication.stderr || `guarded create failed with exit ${publication.exitCode}`)
++        }
++        if (publication.stdout === 'exists') {
++          throw new FsError(
++            `cannot overwrite existing "${target.displayPath}" without reading it first`,
++            'FS_NOT_OBSERVED',
++          )
++        }
++        if (publication.stdout !== 'created') {
++          throw new Error('guarded create returned an invalid publication result')
++        }
++        committed = { ...staged, name: posix.basename(targetPath), path: targetPath }
++      } else {
++        committed = await sandbox.files.rename(temporary, targetPath)
++      }
++      try {
++        await sandbox.files.remove(stagingDirectory)
++      } catch (_committedStagingCleanupFailure) {
++        // The target is already committed; an empty private directory cannot turn that write into a failure.
++      }
++      return entryVersion(targetPath, committed)
++    } catch (error: unknown) {
++      if (stagingDirectoryCreated) {
++        try {
++          await sandbox.files.remove(stagingDirectory)
++        } catch (_stagingDirectoryAlreadyAbsentOrCleanupFailed) {
++          // Only the private staging directory is swallowed; the original failure owns the operation.
++        }
++      }
++      throw mapError(error, 'write', target.displayPath, signal)
++    }
++  }
++}
++
++export default CubeSandboxFileSystem
+diff --git a/packages/cubesandbox/fs-cubesandbox/src/invariant.ts b/packages/cubesandbox/fs-cubesandbox/src/invariant.ts
+new file mode 100644
+index 0000000000..a1ca1b251b
+--- /dev/null
++++ b/packages/cubesandbox/fs-cubesandbox/src/invariant.ts
+@@ -0,0 +1,30 @@
++/**
++ * Package-owned invariant companion for `@deepseek-ai/dsh-fs-cubesandbox`.
++ * @module @deepseek-ai/dsh-fs-cubesandbox/invariant
++ */
++
++/* jscpd:ignore-start */
++import type { Context } from '@deepseek-ai/cordis'
++import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
++
++const PACKAGE_NAME = '@deepseek-ai/dsh-fs-cubesandbox'
++
++/** Cordis companion plugin name. */
++export const name = 'fs-cubesandbox-invariant'
++/** Service required before the companion can reserve package ownership. */
++export const inject = ['invariants']
++
++/**
++ * No runtime invariant: the filesystem provider owns no independent mutable
++ * state beyond the remote sandbox it mirrors.
++ */
++const install: InvariantInstaller = () => {}
++
++/**
++ * Register this package's invariant companion.
++ * @param ctx - Cordis context carrying the invariant service.
++ * @returns the installed registration's disposer after setup succeeds.
++ */
++export const apply = (ctx: Context): Promise<() => void> =>
++  Promise.resolve(ctx.invariants.register(PACKAGE_NAME, install))
++/* jscpd:ignore-end */
+diff --git a/packages/cubesandbox/fs-cubesandbox/tsconfig.json b/packages/cubesandbox/fs-cubesandbox/tsconfig.json
+new file mode 100644
+index 0000000000..b79d60192e
+--- /dev/null
++++ b/packages/cubesandbox/fs-cubesandbox/tsconfig.json
+@@ -0,0 +1,25 @@
++{
++  "extends": "../../../tsconfig.base.json",
++  "compilerOptions": {
++    "rootDir": "src",
++    "outDir": "lib/types"
++  },
++  "include": ["src"],
++  "references": [
++    {
++      "path": "../../../vendor/cosmokit"
++    },
++    {
++      "path": "../../../vendor/cordis"
++    },
++    {
++      "path": "../cubesandbox"
++    },
++    {
++      "path": "../../fs/fs"
++    },
++    {
++      "path": "../../runtime-diagnostics/invariants"
++    }
++  ]
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/README.md b/packages/cubesandbox/subprocess-cubesandbox/README.md
+new file mode 100644
+index 0000000000..c97cc9212d
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/README.md
+@@ -0,0 +1,31 @@
++# @deepseek-ai/dsh-subprocess-cubesandbox
++
++`SubprocessRuntime` 抽象在 CubeSandbox 沙箱内的实现，向 `ctx.subprocess` 注册。依赖
++`@deepseek-ai/dsh-cubesandbox` 提供的 `ctx.cubesandbox`，使命令执行与文件系统共享同一个远程 Linux 世界。
++
++与 `@deepseek-ai/dsh-subprocess-e2b`（用远程状态文件重建后台进程）不同，本实现直接对接
++envd 的 `process.Process` Connect-JSON RPC：
++
++- `spawn` → `Start`（后台流式），拿到 `start.pid`、分离的 `data.stdout`/`data.stderr`、`end.exitCode`；
++  stdin 走 `SendInput`（`input.stdin`），终止走 `SendSignal`（`SIGNAL_SIGTERM` → grace → `SIGNAL_SIGKILL`）。
++- `spawnTerminal` → 复用 CubeSandbox SDK 的 `sandbox.pty`（`create`/`sendStdin`/`kill`）。
++- `resolveExecutable` → 同步 `commands.run` 的 `command -v`。
++
++## 已知限制
++
++- **pid 级终止（非进程组）**：envd 的 `SendSignal` 针对单个 pid。逃逸出父进程信号处理的
++  后代不会被独立回收——这是相对 `subprocess-local`/`subprocess-e2b`（用 OS 进程组管理整棵树）的
++  已知 provider 差异。终端的 `signalForeground` 通过 `kill -N -- -<pgid>` 尽力覆盖前台进程组。
++- **spill 落在 host 侧**：collect 模式的完整流溢写到 host 本地临时文件（envd 已把字节流到 host），
++  而非远程沙箱。
++- **协议假设**：`SIGNAL_SIGTERM` 枚举名与命令进程 stdin 的 `input.stdin` 字段名依据 envd
++  `Signal`/`ProcessInput` 的命名对称推断（`SIGNAL_SIGKILL` 与 `input.pty` 在 SDK 中已验证）。
++  首次对接新版 envd 时建议实测确认。
++
++## 使用
++
++```ts
++ctx.plugin(CubeSandboxSubprocessRuntime)
++```
++
++无配置项。需与 `CubeSandboxRuntime` 一同加载（提供 `ctx.cubesandbox`）。
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/package.json b/packages/cubesandbox/subprocess-cubesandbox/package.json
+new file mode 100644
+index 0000000000..5e466a83d4
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/package.json
+@@ -0,0 +1,52 @@
++{
++  "name": "@deepseek-ai/dsh-subprocess-cubesandbox",
++  "description": "CubeSandbox subprocess implementation for DeepSeek Harness",
++  "version": "0.1.0",
++  "publishConfig": {
++    "access": "public"
++  },
++  "repository": {
++    "type": "git",
++    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
++    "directory": "packages/cubesandbox/subprocess-cubesandbox"
++  },
++  "type": "module",
++  "main": "lib/index.js",
++  "types": "lib/types/index.d.ts",
++  "exports": {
++    ".": {
++      "types": "./lib/types/index.d.ts",
++      "default": "./lib/index.js"
++    },
++    "./invariant": {
++      "types": "./lib/types/invariant.d.ts",
++      "default": "./lib/invariant.js"
++    },
++    "./src/*": "./src/*",
++    "./package.json": "./package.json"
++  },
++  "files": [
++    "lib/index.js",
++    "lib/invariant.js",
++    "lib/types/**/*.d.ts"
++  ],
++  "license": "MIT",
++  "dependencies": {
++    "undici": "^6.19.8"
++  },
++  "peerDependencies": {
++    "@deepseek-ai/dsh-cubesandbox": "workspace:^",
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/dsh-subprocess": "workspace:^",
++    "@deepseek-ai/dsh-timeout": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  },
++  "devDependencies": {
++    "@deepseek-ai/dsh-cubesandbox": "workspace:^",
++    "@deepseek-ai/dsh-invariants": "workspace:^",
++    "@deepseek-ai/dsh-loader-smoke": "workspace:^",
++    "@deepseek-ai/dsh-subprocess": "workspace:^",
++    "@deepseek-ai/dsh-timeout": "workspace:^",
++    "@deepseek-ai/cordis": "workspace:^"
++  }
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/scripts/probe-envd-start.ts b/packages/cubesandbox/subprocess-cubesandbox/scripts/probe-envd-start.ts
+new file mode 100644
+index 0000000000..a3108bbebf
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/scripts/probe-envd-start.ts
+@@ -0,0 +1,127 @@
++/**
++ * Standalone probe to diagnose the "subprocess-cubesandbox: Start failed:
++ * HTTP 504" issue. Run it on the Linux box that can reach CubeAPI/CubeProxy.
++ *
++ * It opens ONE real sandbox, then exercises the envd `/process.Process/Start`
++ * endpoint two ways against the SAME sandbox:
++ *
++ *   [A] SDK blocking `commands.run(...)`  — reads the whole stream to `end`.
++ *   [B] background Start + await FIRST frame — the adapter's code path that 504s.
++ *
++ * Comparing the two isolates the fault:
++ *   - If [A] works and [B] 504s  → the first `start` frame is being buffered by
++ *     the gateway (immediate-return semantics broken for our path).
++ *   - If both 504                → sandbox/network/token problem, not the adapter.
++ *   - If both work               → the bug is elsewhere in the adapter wiring.
++ *
++ * Usage (on Linux, inside the repo):
++ *   export CUBE_API_URL=http://<CubeAPI-IP>:3000
++ *   export CUBE_TEMPLATE_ID=<templateId>
++ *   # export CUBE_API_KEY=... / CUBE_PROXY_NODE_IP=... if your deployment needs them
++ *   pnpm exec tsx packages/cubesandbox/subprocess-cubesandbox/scripts/probe-envd-start.ts
++ */
++
++import { Buffer } from 'node:buffer'
++import { fetch } from 'undici'
++import { Sandbox } from '@deepseek-ai/dsh-cubesandbox'
++
++const ENVD_PORT = 49983
++const CONNECT_CONTENT_TYPE = 'application/connect+json'
++
++function encodeConnectEnvelope(data: Buffer, flags = 0): Buffer {
++  const header = Buffer.alloc(5)
++  header.writeUInt8(flags, 0)
++  header.writeUInt32BE(data.length, 1)
++  return Buffer.concat([header, data])
++}
++
++function line(label: string, value: unknown): void {
++  console.log(`  ${label.padEnd(22)} ${String(value)}`)
++}
++
++async function main(): Promise<void> {
++  const templateId = process.env.CUBE_TEMPLATE_ID
++  if (!templateId) throw new Error('set CUBE_TEMPLATE_ID')
++
++  console.log('== opening sandbox ==')
++  const sandbox = await Sandbox.create({ config: { templateId } })
++  const anySb = sandbox as unknown as {
++    sandboxId: string
++    dataUrl(port: number, path: string): string
++    dataDispatcher: unknown
++    envdAccessToken?: string
++    trafficTokenHeaders(): Record<string, string>
++    config: { requestTimeoutMs?: number }
++  }
++  line('sandboxId', anySb.sandboxId)
++  line('Start URL', anySb.dataUrl(ENVD_PORT, '/process.Process/Start'))
++  line('hasDispatcher', anySb.dataDispatcher !== undefined)
++  line('hasEnvdToken', Boolean(anySb.envdAccessToken))
++  line('trafficHeaders', JSON.stringify(anySb.trafficTokenHeaders()))
++
++  try {
++    // ── [A] SDK blocking run ────────────────────────────────────────────────
++    console.log('\n== [A] SDK commands.run("echo hi") ==')
++    const t0 = Date.now()
++    try {
++      const r = await sandbox.commands.run('echo hi', { timeoutMs: 15000 })
++      line('elapsedMs', Date.now() - t0)
++      line('exitCode', r.exitCode)
++      line('stdout', JSON.stringify(r.stdout))
++      console.log('  [A] OK')
++    } catch (err) {
++      line('elapsedMs', Date.now() - t0)
++      console.log('  [A] FAILED:', (err as Error).message)
++    }
++
++    // ── [B] background Start, await FIRST frame (the adapter path) ───────────
++    console.log('\n== [B] background Start + await first frame ==')
++    const headers: Record<string, string> = {
++      'Content-Type': CONNECT_CONTENT_TYPE,
++      'Connect-Protocol-Version': '1',
++      'Connect-Content-Encoding': 'identity',
++      ...anySb.trafficTokenHeaders(),
++      Authorization: `Basic ${Buffer.from('root:').toString('base64')}`,
++    }
++    if (anySb.envdAccessToken) headers['X-Access-Token'] = anySb.envdAccessToken
++
++    const payload = { process: { cmd: '/bin/bash', args: ['-l', '-c', 'echo hi; sleep 1'], envs: {} }, stdin: false }
++    const body = encodeConnectEnvelope(Buffer.from(JSON.stringify(payload), 'utf-8'))
++    const t1 = Date.now()
++    const fetchInit: Record<string, unknown> = { method: 'POST', headers, body }
++    if (anySb.dataDispatcher !== undefined) fetchInit.dispatcher = anySb.dataDispatcher
++    try {
++      const resp = await fetch(anySb.dataUrl(ENVD_PORT, '/process.Process/Start'), fetchInit)
++      line('http status', resp.status)
++      if (resp.status >= 400) {
++        line('body head', (await resp.text().catch(() => '')).slice(0, 200))
++        console.log('  [B] FAILED at HTTP layer')
++      } else if (!resp.body) {
++        console.log('  [B] no body')
++      } else {
++        const reader = (resp.body as ReadableStream<Uint8Array>).getReader()
++        const first = await reader.read()
++        line('firstFrameMs', Date.now() - t1)
++        line('firstChunkBytes', first.value ? first.value.length : 0)
++        if (first.value) {
++          // Skip the 5-byte envelope header, print the JSON frame.
++          const buf = Buffer.from(first.value)
++          line('firstFrame', buf.subarray(5).toString('utf-8').slice(0, 200))
++        }
++        await reader.cancel().catch(() => undefined)
++        console.log('  [B] first frame arrived — immediate-return works')
++      }
++    } catch (err) {
++      line('elapsedMs', Date.now() - t1)
++      console.log('  [B] FAILED:', (err as Error).message)
++    }
++  } finally {
++    console.log('\n== killing sandbox ==')
++    await sandbox.kill().catch(() => undefined)
++  }
++}
++
++main().catch((err) => {
++  console.error(err)
++  process.exitCode = 1
++})
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/envd.ts b/packages/cubesandbox/subprocess-cubesandbox/src/envd.ts
+new file mode 100644
+index 0000000000..16009f7c82
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/envd.ts
+@@ -0,0 +1,420 @@
++/**
++ * Direct envd `process.Process` client for the CubeSandbox subprocess adapter.
++ *
++ * The `@cubesandbox/sdk` `Commands` class only exposes a blocking `run`, so a
++ * managed background process (live pid, separated stdout/stderr, stdin writes,
++ * and signal-based termination) is spoken directly to envd's Connect-JSON RPC.
++ * The wire format mirrors the SDK's own `commands.ts`/`pty.ts`: streaming
++ * `Start` uses framed `application/connect+json`; the `SendInput`/`SendSignal`
++ * selector calls use unary `application/json`. protobuf `bytes` fields are
++ * base64 strings on the JSON side.
++ *
++ * The connection primitives (`dataUrl`, `dataDispatcher`, `envdAccessToken`,
++ * `trafficTokenHeaders`, `config`) are stable public members of the SDK
++ * `Sandbox`; the Connect envelope framing is reproduced here so the adapter
++ * does not depend on symbols the SDK package does not export.
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox/envd
++ */
++
++import { Buffer } from 'node:buffer'
++import { fetch } from 'undici'
++import type { Dispatcher } from 'undici'
++import type { Sandbox } from '@deepseek-ai/dsh-cubesandbox'
++
++/** envd process port, shared with the CubeSandbox SDK. */
++export const ENVD_PORT = 49983
++const CONNECT_PROTOCOL_VERSION = '1'
++const CONNECT_CONTENT_TYPE = 'application/connect+json'
++const CONNECT_END_STREAM_FLAG = 0x02
++const CONNECT_COMPRESSED_FLAG = 0x01
++const MAX_CONNECT_ENVELOPE_SIZE = 64 * 1024 * 1024
++const DEFAULT_ENVD_USER = 'root'
++
++/** envd signal enum names (see envd `process.proto` `Signal`). */
++export const SIGNAL_SIGTERM = 'SIGNAL_SIGTERM'
++export const SIGNAL_SIGKILL = 'SIGNAL_SIGKILL'
++
++/** One decoded envd process event (`{ start | data | end | keepalive }`). */
++export interface ProcessEvent {
++  start?: { pid?: number | string }
++  data?: { stdout?: string; stderr?: string; pty?: string }
++  end?: {
++    exitCode?: number | string
++    exit_code?: number | string
++    status?: string
++    error?: string
++    exited?: boolean
++  }
++  keepalive?: unknown
++}
++
++/**
++ * A started envd command. The request has been sent and the response stream is
++ * live, but no frame has been read yet: the caller must drive `events` to pump
++ * the stream. `pid` resolves when the first `start` frame is observed by that
++ * consumer — never block on it before consuming, or the gateway may buffer the
++ * first frame until the read deadline and surface HTTP 504.
++ */
++export interface StartedProcess {
++  /** Resolves with the remote pid once the `start` frame arrives. */
++  pid: Promise<number>
++  /** The live process event stream; the caller is its sole consumer. */
++  events: AsyncGenerator<ProcessEvent>
++}
++
++/** `Authorization: Basic base64(user:)` header for envd. */
++function basicAuthUser(user: string): string {
++  return `Basic ${Buffer.from(`${user}:`).toString('base64')}`
++}
++
++/**
++ * Fetch-options fragment carrying the data-plane dispatcher, omitted entirely
++ * when the SDK has none (so `exactOptionalPropertyTypes` never sees `undefined`).
++ * @param sandbox - Live SDK handle.
++ * @returns `{ dispatcher }` or `{}`.
++ */
++function dispatcherOption(sandbox: Sandbox): { dispatcher?: Dispatcher } {
++  const dispatcher = sandbox.dataDispatcher
++  return dispatcher === undefined ? {} : { dispatcher }
++}
++
++/** Encode one Connect envelope: `[flags:1][len:4 BE][payload]`. */
++function encodeConnectEnvelope(data: Buffer, flags = 0): Buffer {
++  const header = Buffer.alloc(5)
++  header.writeUInt8(flags, 0)
++  header.writeUInt32BE(data.length, 1)
++  return Buffer.concat([header, data])
++}
++
++/**
++ * Yield each complete Connect frame from a byte stream. Each received byte is
++ * copied at most once, avoiding quadratic concatenation when one frame spans
++ * many chunks.
++ * @param body - Web ReadableStream of Connect-framed bytes.
++ * @returns async frames of `{ flags, payload }`.
++ */
++async function* readConnectFrames(
++  body: ReadableStream<Uint8Array>,
++): AsyncGenerator<{ flags: number; payload: Buffer }> {
++  const reader = body.getReader()
++  const chunks: Buffer[] = []
++  let buffered = 0
++
++  const peekHeader = (): { flags: number; size: number } => {
++    const first = chunks[0] as Buffer
++    if (first.length >= 5) return { flags: first.readUInt8(0), size: first.readUInt32BE(1) }
++    const head = Buffer.allocUnsafe(5)
++    let filled = 0
++    for (const chunk of chunks) {
++      const copyLen = Math.min(chunk.length, 5 - filled)
++      chunk.copy(head, filled, 0, copyLen)
++      filled += copyLen
++      if (filled === 5) break
++    }
++    return { flags: head.readUInt8(0), size: head.readUInt32BE(1) }
++  }
++
++  const take = (n: number): Buffer => {
++    const first = chunks[0] as Buffer
++    if (first.length >= n) {
++      buffered -= n
++      if (first.length === n) {
++        chunks.shift()
++        return first
++      }
++      chunks[0] = first.subarray(n)
++      return first.subarray(0, n)
++    }
++    const out = Buffer.allocUnsafe(n)
++    let filled = 0
++    while (filled < n) {
++      const chunk = chunks[0] as Buffer
++      const need = n - filled
++      if (chunk.length <= need) {
++        chunk.copy(out, filled)
++        filled += chunk.length
++        chunks.shift()
++      } else {
++        chunk.copy(out, filled, 0, need)
++        chunks[0] = chunk.subarray(need)
++        filled = n
++      }
++    }
++    buffered -= n
++    return out
++  }
++
++  try {
++    for (;;) {
++      while (buffered >= 5) {
++        const { flags, size } = peekHeader()
++        if (size > MAX_CONNECT_ENVELOPE_SIZE) {
++          throw new Error(`subprocess-cubesandbox: Connect stream message too large: ${size} bytes`)
++        }
++        if (buffered < 5 + size) break
++        const frame = take(5 + size)
++        yield { flags, payload: frame.subarray(5, 5 + size) }
++      }
++      const { done, value } = await reader.read()
++      if (done) break
++      if (value && value.length > 0) {
++        const chunk = Buffer.from(value)
++        chunks.push(chunk)
++        buffered += chunk.length
++      }
++    }
++  } finally {
++    reader.releaseLock()
++  }
++  if (buffered > 0) throw new Error('subprocess-cubesandbox: Connect stream ended with a partial message')
++}
++
++/** Throw if an end-stream trailer carries a Connect error. */
++function raiseConnectEndStream(payload: Buffer): void {
++  if (payload.length === 0) return
++  let data: { error?: { message?: string; code?: string } }
++  try {
++    data = JSON.parse(payload.toString('utf-8')) as typeof data
++  } catch {
++    return
++  }
++  const error = data.error
++  if (!error) return
++  const message = String(error.message ?? 'Connect stream error').trim()
++  throw new Error(error.code ? `${error.code}: ${message}` : message)
++}
++
++/** Parse an exit code out of envd's free-form `status` string. */
++export function exitCodeFromStatus(status: unknown): number | null {
++  if (typeof status !== 'string') return null
++  const exitMatch = status.match(/(?:exit status|exited with code)\s+(-?\d+)/)
++  if (exitMatch) return Number.parseInt(exitMatch[1] as string, 10)
++  const signalMatch = status.match(/(?:signal|terminated by signal)\s+(\d+)/)
++  if (signalMatch) return 128 + Number.parseInt(signalMatch[1] as string, 10)
++  if (status === 'exited') return 0
++  return null
++}
++
++/** Best-effort exit-code extraction from an envd end event. */
++export function extractExitCode(end: NonNullable<ProcessEvent['end']>): number | null {
++  if (end.exitCode !== undefined && end.exitCode !== null) return Number(end.exitCode)
++  if (end.exit_code !== undefined && end.exit_code !== null) return Number(end.exit_code)
++  const parsed = exitCodeFromStatus(end.status)
++  if (parsed !== null) return parsed
++  if (end.exited === true) return 0
++  return null
++}
++
++function streamingHeaders(sandbox: Sandbox, user: string, timeoutMs?: number): Record<string, string> {
++  const headers: Record<string, string> = {
++    'Content-Type': CONNECT_CONTENT_TYPE,
++    'Connect-Protocol-Version': CONNECT_PROTOCOL_VERSION,
++    'Connect-Content-Encoding': 'identity',
++    ...sandbox.trafficTokenHeaders(),
++    Authorization: basicAuthUser(user),
++  }
++  if (timeoutMs !== undefined && timeoutMs > 0) headers['Connect-Timeout-Ms'] = String(Math.trunc(timeoutMs))
++  const accessToken = sandbox.envdAccessToken
++  if (accessToken) headers['X-Access-Token'] = accessToken
++  return headers
++}
++
++function unaryHeaders(sandbox: Sandbox, user: string): Record<string, string> {
++  const headers: Record<string, string> = {
++    'Content-Type': 'application/json',
++    'Connect-Protocol-Version': CONNECT_PROTOCOL_VERSION,
++    ...sandbox.trafficTokenHeaders(),
++    Authorization: basicAuthUser(user),
++  }
++  const accessToken = sandbox.envdAccessToken
++  if (accessToken) headers['X-Access-Token'] = accessToken
++  return headers
++}
++
++/** Options for {@link startCommandProcess}. */
++export interface StartCommandOptions {
++  argv: readonly string[]
++  cwd: string
++  envs: Record<string, string>
++  /** Open the process stdin channel so {@link sendProcessInput} can write. */
++  stdin: boolean
++  user?: string
++  /** Idle abort signal for the streaming request. */
++  signal?: AbortSignal
++}
++
++/**
++ * Start one command on envd via `Start`. The request is sent and the response
++ * stream returned WITHOUT reading any frame: the caller must consume `events`
++ * to pump the stream, and `pid` resolves when that consumer reaches the first
++ * `start` frame. This non-blocking shape is deliberate — awaiting the first
++ * frame here lets CubeProxy buffer it until the read deadline (HTTP 504) for
++ * commands whose first output is not instantaneous.
++ * @param sandbox - Live CubeSandbox SDK handle.
++ * @param options - Fully specified command, environment, and stdin disposition.
++ * @returns the pending remote pid and the live process event generator.
++ */
++export async function startCommandProcess(
++  sandbox: Sandbox,
++  options: StartCommandOptions,
++): Promise<StartedProcess> {
++  const user = options.user ?? DEFAULT_ENVD_USER
++  const process: Record<string, unknown> = {
++    cmd: options.argv[0],
++    args: options.argv.slice(1),
++    envs: options.envs,
++  }
++  if (options.cwd) process.cwd = options.cwd
++  const payload = { process, stdin: options.stdin }
++  const body = encodeConnectEnvelope(Buffer.from(JSON.stringify(payload), 'utf-8'))
++
++  const resp = await fetch(sandbox.dataUrl(ENVD_PORT, '/process.Process/Start'), {
++    method: 'POST',
++    headers: streamingHeaders(sandbox, user),
++    body,
++    ...dispatcherOption(sandbox),
++    ...(options.signal !== undefined ? { signal: options.signal } : {}),
++  })
++  if (resp.status >= 400) {
++    const detail = (await resp.text().catch(() => '')).trim()
++    throw new Error(`subprocess-cubesandbox: Start failed: HTTP ${resp.status}${detail ? `: ${detail}` : ''}`)
++  }
++  if (!resp.body) throw new Error('subprocess-cubesandbox: Start stream closed before any frame')
++
++  const pidState = withResolvers<number>()
++  // The consumer must observe pid rejection even if it never awaits it.
++  void pidState.promise.catch(() => undefined)
++  const raw = iterProcessEvents(resp.body as ReadableStream<Uint8Array>)
++  const events = withStartPid(raw, pidState)
++  return { pid: pidState.promise, events }
++}
++
++/** Minimal `Promise.withResolvers` shim for older lib targets. */
++function withResolvers<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void } {
++  let resolve!: (value: T) => void
++  let reject!: (reason: unknown) => void
++  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
++  return { promise, resolve, reject }
++}
++
++/**
++ * Wrap the raw event stream so the first `start` frame resolves the pid (and is
++ * not yielded, having no output), every other frame passes through, and any
++ * stream error or a start-less end rejects the pending pid.
++ */
++async function* withStartPid(
++  raw: AsyncGenerator<ProcessEvent>,
++  pidState: { resolve: (value: number) => void; reject: (reason: unknown) => void },
++): AsyncGenerator<ProcessEvent> {
++  let pidSeen = false
++  try {
++    for await (const event of raw) {
++      if (!pidSeen && event.start && event.start.pid !== undefined && event.start.pid !== null) {
++        const pid = Number(event.start.pid)
++        if (!Number.isSafeInteger(pid) || pid <= 0) {
++          const error = new Error(`subprocess-cubesandbox: envd returned invalid command pid ${String(event.start.pid)}`)
++          pidState.reject(error)
++          throw error
++        }
++        pidSeen = true
++        pidState.resolve(pid)
++        continue
++      }
++      yield event
++    }
++    if (!pidSeen) {
++      pidState.reject(new Error('subprocess-cubesandbox: Start stream ended before a start event'))
++    }
++  } catch (error: unknown) {
++    if (!pidSeen) pidState.reject(error)
++    throw error
++  }
++}
++
++/**
++ * Reattach nothing — parse the `event` field of each ProcessEvent frame,
++ * stopping (and raising) at the end-of-stream trailer.
++ */
++async function* iterProcessEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<ProcessEvent> {
++  for await (const { flags, payload } of readConnectFrames(body)) {
++    if (flags & CONNECT_COMPRESSED_FLAG) {
++      throw new Error('subprocess-cubesandbox: unsupported compressed Connect stream message')
++    }
++    if (flags & CONNECT_END_STREAM_FLAG) {
++      raiseConnectEndStream(payload)
++      return
++    }
++    const message = JSON.parse(payload.toString('utf-8')) as { event?: ProcessEvent }
++    const event = message.event
++    if (event !== undefined && event !== null) yield event
++  }
++}
++
++/**
++ * Write stdin bytes to a running command process (`SendInput`, `input.stdin`).
++ * @param sandbox - Live SDK handle.
++ * @param pid - Target process id.
++ * @param data - Raw stdin bytes.
++ * @param user - envd process auth user.
++ */
++export async function sendProcessInput(
++  sandbox: Sandbox,
++  pid: number,
++  data: Uint8Array,
++  user = DEFAULT_ENVD_USER,
++): Promise<void> {
++  await unary(sandbox, 'SendInput', {
++    process: { pid },
++    input: { stdin: Buffer.from(data).toString('base64') },
++  }, user)
++}
++
++/**
++ * Deliver a signal to a running process (`SendSignal`). A missing process is
++ * tolerated (already exited).
++ * @param sandbox - Live SDK handle.
++ * @param pid - Target process id.
++ * @param signal - envd signal enum name.
++ * @param user - envd process auth user.
++ */
++export async function sendProcessSignal(
++  sandbox: Sandbox,
++  pid: number,
++  signal: string,
++  user = DEFAULT_ENVD_USER,
++): Promise<void> {
++  await unary(sandbox, 'SendSignal', { process: { pid }, signal }, user, true)
++}
++
++async function unary(
++  sandbox: Sandbox,
++  method: string,
++  payload: Record<string, unknown>,
++  user: string,
++  allowNotFound = false,
++): Promise<void> {
++  const timeoutMs = sandbox.config.requestTimeoutMs
++  const resp = await fetch(sandbox.dataUrl(ENVD_PORT, `/process.Process/${method}`), {
++    method: 'POST',
++    headers: unaryHeaders(sandbox, user),
++    body: JSON.stringify(payload),
++    ...dispatcherOption(sandbox),
++    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
++  })
++  if (resp.status >= 400) {
++    const detail = (await resp.text().catch(() => '')).trim()
++    if (allowNotFound && (resp.status === 404 || isNotFoundBody(detail))) return
++    throw new Error(`subprocess-cubesandbox: ${method} failed: HTTP ${resp.status}${detail ? `: ${detail}` : ''}`)
++  }
++  await resp.text().catch(() => undefined)
++}
++
++function isNotFoundBody(body: string): boolean {
++  if (!body) return false
++  try {
++    const parsed = JSON.parse(body) as { code?: string }
++    return typeof parsed.code === 'string' && parsed.code.toLowerCase() === 'not_found'
++  } catch {
++    return false
++  }
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/index.ts b/packages/cubesandbox/subprocess-cubesandbox/src/index.ts
+new file mode 100644
+index 0000000000..2e445a2af8
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/index.ts
+@@ -0,0 +1,173 @@
++/**
++ * CubeSandbox Service Provider for the subprocess capability seam. Executables are resolved,
++ * commands are streamed, and terminals are allocated inside the shared sandbox
++ * owned by `ctx.cubesandbox`, so process and filesystem operations inhabit one
++ * remote Linux world.
++ *
++ * Unlike `@deepseek-ai/dsh-subprocess-e2b`, which reconstructs background
++ * processes from remote state files, this provider speaks envd's
++ * `process.Process` RPC directly (live pid, separated stdio, `SendInput`,
++ * `SendSignal`). Termination is pid-scoped rather than process-group-scoped:
++ * envd signals a single pid, so a descendant that escapes its parent's signal
++ * handling is a documented provider limit.
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox
++ */
++
++import { posix } from 'node:path'
++import { Context } from '@deepseek-ai/cordis'
++import { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
++import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
++import type {
++  SubprocessHandle,
++  SubprocessSpawnSpec,
++  SubprocessTerminalHandle,
++  SubprocessTerminalSpawnSpec,
++} from '@deepseek-ai/dsh-subprocess'
++import { cubeControlEnvs, quoteCubeShellArg } from '@deepseek-ai/dsh-cubesandbox'
++import { CubeSandboxSubprocessHandle } from './process.ts'
++import { spawnCubeSandboxTerminal } from './terminal.ts'
++
++/**
++ * Enforce the seam's documented grace bound (positive, finite, one Node timer).
++ * @param graceMs - The spec's cleanup grace in milliseconds.
++ */
++function requireRepresentableGrace(graceMs: number): void {
++  if (!Number.isFinite(graceMs) || graceMs <= 0 || graceMs > MAX_TIMER_DELAY_MS) {
++    throw new Error(`subprocess graceMs must be a positive finite number no greater than ${MAX_TIMER_DELAY_MS}`)
++  }
++}
++
++/** CubeSandbox command manager registered as `ctx.subprocess`. */
++export class CubeSandboxSubprocessRuntime extends SubprocessRuntime {
++  static inject = ['cubesandbox']
++
++  private readonly live = new Set<CubeSandboxSubprocessHandle>()
++  private readonly terminals = new Set<SubprocessTerminalHandle>()
++  private disposing = false
++
++  /** Create the CubeSandbox subprocess service and bind its disposal policy. */
++  constructor(ctx: Context) {
++    super(ctx)
++    ctx.effect(() => async () => {
++      this.disposing = true
++      const pending: Promise<unknown>[] = []
++      for (const handle of this.live) {
++        handle.terminate()
++        pending.push(handle.waitForExit().then(async () => {
++          await handle.done.catch(() => undefined)
++          this.live.delete(handle)
++        }))
++      }
++      for (const terminal of this.terminals) {
++        pending.push(terminal.terminate().then(() => { this.terminals.delete(terminal) }))
++      }
++      const outcomes = await Promise.allSettled(pending)
++      const failures = outcomes.flatMap<unknown>(outcome =>
++        outcome.status === 'rejected' ? [outcome.reason as unknown] : [])
++      if (failures.length === 1) throw asError(failures[0])
++      if (failures.length > 1) throw new AggregateError(failures, 'subprocess-cubesandbox: teardown failed')
++    }, 'cubesandbox subprocess teardown')
++  }
++
++  /** @inheritdoc */
++  async resolveExecutable(
++    command: string,
++    env?: Readonly<Record<string, string>>,
++    signal?: AbortSignal,
++  ): Promise<string> {
++    if (command.length === 0) throw new Error('subprocess-cubesandbox: executable name must be non-empty')
++    signal?.throwIfAborted()
++    const sandbox = await this.ctx.cubesandbox.getSandbox()
++    if (posix.isAbsolute(command)) {
++      const probe = await sandbox.commands.run(
++        `test -f ${quoteCubeShellArg(command)} -a -x ${quoteCubeShellArg(command)}`,
++        { envs: cubeControlEnvs() },
++      )
++      signal?.throwIfAborted()
++      if (probe.exitCode !== 0) {
++        throw new Error(`subprocess-cubesandbox: ${JSON.stringify(command)} is not an executable file`)
++      }
++      return command
++    }
++    if (command.includes('/')) {
++      throw new Error(
++        `subprocess-cubesandbox: command ${JSON.stringify(command)} is a relative path; use an absolute path or a bare PATH name`,
++      )
++    }
++    const path = env?.PATH
++    const prefix = path === undefined ? '' : `PATH=${quoteCubeShellArg(path)} `
++    const result = await sandbox.commands.run(
++      `${prefix}command -v -- ${quoteCubeShellArg(command)}`,
++      { envs: cubeControlEnvs(), cwd: this.ctx.cubesandbox.cwd },
++    )
++    signal?.throwIfAborted()
++    if (result.exitCode !== 0) {
++      throw new Error(`subprocess-cubesandbox: executable ${JSON.stringify(command)} was not found on PATH`)
++    }
++    const executable = result.stdout.trim()
++    if (executable.includes('\n') || (!posix.isAbsolute(executable) && !executable.includes('/'))) {
++      throw new Error(`subprocess-cubesandbox: executable ${JSON.stringify(command)} did not resolve to one absolute path`)
++    }
++    return posix.resolve(this.ctx.cubesandbox.cwd, executable)
++  }
++
++  /** @inheritdoc */
++  spawn(spec: SubprocessSpawnSpec): SubprocessHandle {
++    if (this.disposing) throw new Error('subprocess-cubesandbox: service is disposing')
++    const program = spec.argv[0]
++    if (program === undefined || program.length === 0) {
++      throw new Error('invalid argv: expected a non-empty program name at argv[0]')
++    }
++    requireRepresentableGrace(spec.graceMs)
++    if (spec.signal?.aborted === true) {
++      throw new Error(`aborted before spawn: ${String(spec.signal.reason)}`)
++    }
++    const handle = new CubeSandboxSubprocessHandle(this.ctx.cubesandbox, spec)
++    this.live.add(handle)
++    const release = async (): Promise<void> => {
++      await handle.waitForExit()
++      this.live.delete(handle)
++    }
++    void handle.done.then(release, release).catch((_automaticReleaseFailure: unknown) => {
++      // Retain the handle so service disposal can retry its cleanup transaction.
++    })
++    return handle
++  }
++
++  /** @inheritdoc */
++  async spawnTerminal(spec: SubprocessTerminalSpawnSpec): Promise<SubprocessTerminalHandle> {
++    if (this.disposing) throw new Error('subprocess-cubesandbox: service is disposing')
++    const program = spec.argv[0]
++    if (program === undefined || program.length === 0) {
++      throw new Error('subprocess-cubesandbox: terminal argv must contain a program')
++    }
++    requireRepresentableGrace(spec.graceMs)
++    spec.signal?.throwIfAborted()
++    const sandbox = await this.ctx.cubesandbox.getSandbox()
++    const terminal = await spawnCubeSandboxTerminal(sandbox, spec)
++    if (this.disposing) {
++      await terminal.terminate()
++      throw new Error('subprocess-cubesandbox: service disposed during terminal setup')
++    }
++    this.terminals.add(terminal)
++    const release = async (): Promise<void> => {
++      await terminal.terminate()
++      this.terminals.delete(terminal)
++    }
++    void terminal.done.then(release, release).catch((_automaticReleaseFailure: unknown) => {
++      // Retain the terminal so service disposal can retry its cleanup transaction.
++    })
++    return terminal
++  }
++}
++
++/**
++ * Normalize an unknown rejection into an Error.
++ * @param error - Any thrown or rejected value.
++ * @returns the value itself when already an Error, else a stringified wrapper.
++ */
++function asError(error: unknown): Error {
++  return error instanceof Error ? error : new Error(String(error))
++}
++
++export default CubeSandboxSubprocessRuntime
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/invariant.ts b/packages/cubesandbox/subprocess-cubesandbox/src/invariant.ts
+new file mode 100644
+index 0000000000..bb8bb2b8a8
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/invariant.ts
+@@ -0,0 +1,31 @@
++/**
++ * Package-owned invariant companion for `@deepseek-ai/dsh-subprocess-cubesandbox`.
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox/invariant
++ */
++
++/* jscpd:ignore-start */
++import type { Context } from '@deepseek-ai/cordis'
++import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
++
++const PACKAGE_NAME = '@deepseek-ai/dsh-subprocess-cubesandbox'
++
++/** Cordis companion plugin name. */
++export const name = 'subprocess-cubesandbox-invariant'
++/** Service required before the companion can reserve package ownership. */
++export const inject = ['invariants']
++
++/**
++ * No runtime invariant: managed processes and terminals are tracked by the
++ * service itself and torn down on disposal, owning no state beyond the remote
++ * sandbox they run in.
++ */
++const install: InvariantInstaller = () => {}
++
++/**
++ * Register this package's invariant companion.
++ * @param ctx - Cordis context carrying the invariant service.
++ * @returns the installed registration's disposer after setup succeeds.
++ */
++export const apply = (ctx: Context): Promise<() => void> =>
++  Promise.resolve(ctx.invariants.register(PACKAGE_NAME, install))
++/* jscpd:ignore-end */
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/output.ts b/packages/cubesandbox/subprocess-cubesandbox/src/output.ts
+new file mode 100644
+index 0000000000..3d4276c125
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/output.ts
+@@ -0,0 +1,124 @@
++/**
++ * Bounded host-side projection of one collected output stream, with an optional
++ * full-stream spill file. Unlike the E2B adapter (whose spill lives in the
++ * remote sandbox), envd streams raw bytes straight to the host, so the complete
++ * stream is spilled to a host-local temporary file when requested.
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox/output
++ */
++
++import { Buffer } from 'node:buffer'
++import { closeSync, openSync, writeSync } from 'node:fs'
++import type { SubprocessOutputRead, SubprocessOutputReader } from '@deepseek-ai/dsh-subprocess'
++
++/**
++ * Offset reader over one collect-mode stream: a bounded in-memory tail plus an
++ * optional host-local spill file holding the complete stream up to its cap.
++ */
++export class CubeSandboxOutputReader implements SubprocessOutputReader {
++  private chunks: Buffer[] = []
++  private retainedBytes = 0
++  private totalBytes = 0
++  private spillFd: number | undefined
++  private spillValid: boolean
++  private spillClosed = false
++
++  /**
++   * @param maxBytes - In-memory tail cap in bytes; overflow keeps the tail.
++   * @param maxSpillBytes - Whole-stream spill cap; `undefined` disables spilling.
++   * @param spillPath - Host-local path for the complete stream, when spilling.
++   */
++  constructor(
++    private readonly maxBytes: number,
++    private readonly maxSpillBytes: number | undefined,
++    private readonly spillPath: string | undefined,
++  ) {
++    this.spillValid = maxSpillBytes !== undefined && spillPath !== undefined
++    if (this.spillValid && spillPath !== undefined) {
++      try {
++        this.spillFd = openSync(spillPath, 'w')
++      } catch {
++        this.spillValid = false
++      }
++    }
++  }
++
++  /** Total bytes observed from the stream. */
++  get size(): number {
++    return this.totalBytes
++  }
++
++  /** Stop advertising the spill (e.g. drain grace expired or cap exceeded). */
++  invalidateSpill(): void {
++    this.spillValid = false
++    this.closeSpill()
++  }
++
++  /**
++   * Append one decoded output chunk to the tail and spill file.
++   * @param bytes - Raw stream bytes.
++   */
++  push(bytes: Uint8Array): void {
++    if (bytes.length === 0) return
++    const chunk = Buffer.from(bytes)
++    this.totalBytes += chunk.length
++    if (this.spillValid && this.spillFd !== undefined) {
++      if (this.maxSpillBytes !== undefined && this.totalBytes > this.maxSpillBytes) {
++        // The complete stream no longer fits; the spill is now incomplete.
++        this.invalidateSpill()
++      } else {
++        try {
++          writeSync(this.spillFd, chunk)
++        } catch {
++          this.invalidateSpill()
++        }
++      }
++    }
++    this.chunks.push(chunk)
++    this.retainedBytes += chunk.length
++    while (this.retainedBytes > this.maxBytes) {
++      const head = this.chunks[0] as Buffer
++      const excess = this.retainedBytes - this.maxBytes
++      if (head.length <= excess) {
++        this.chunks.shift()
++        this.retainedBytes -= head.length
++      } else {
++        this.chunks[0] = head.subarray(excess)
++        this.retainedBytes -= excess
++      }
++    }
++  }
++
++  /** Flush and close the spill file descriptor once the stream ends. */
++  finish(): void {
++    this.closeSpill()
++  }
++
++  /** @inheritdoc */
++  readFrom(fromByte: number): SubprocessOutputRead {
++    const retained = Buffer.concat(this.chunks, this.retainedBytes)
++    const firstRetained = this.totalBytes - this.retainedBytes
++    const lossy = fromByte < firstRetained
++    const start = lossy ? 0 : Math.min(retained.length, Math.max(0, fromByte - firstRetained))
++    return {
++      text: retained.subarray(start).toString('utf8'),
++      nextOffset: this.totalBytes,
++      lossy,
++      ...(lossy && this.spillValid && this.spillPath !== undefined
++        ? { spillPath: this.spillPath }
++        : {}),
++    }
++  }
++
++  private closeSpill(): void {
++    if (this.spillClosed) return
++    this.spillClosed = true
++    if (this.spillFd !== undefined) {
++      try {
++        closeSync(this.spillFd)
++      } catch {
++        // Best-effort close; the spill contents are already flushed per write.
++      }
++      this.spillFd = undefined
++    }
++  }
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/process.ts b/packages/cubesandbox/subprocess-cubesandbox/src/process.ts
+new file mode 100644
+index 0000000000..45f1cce0c3
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/process.ts
+@@ -0,0 +1,292 @@
++/**
++ * One envd-backed command projected onto the subprocess seam. envd exposes a
++ * live pid, separated stdout/stderr frames, stdin via `SendInput`, and
++ * `SendSignal`, so the managed process needs none of the E2B adapter's remote
++ * state files or process-group shell wrappers: termination signals the pid
++ * (SIGTERM → grace → SIGKILL) and the `end` event proves exit.
++ *
++ * Termination is pid-scoped, not process-group-scoped: envd's `SendSignal`
++ * targets a single pid, so a descendant that escapes its parent's signal
++ * handling is not independently reaped here. This is a documented provider
++ * difference from `subprocess-local`/`subprocess-e2b` (which own the tree via
++ * OS process groups).
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox/process
++ */
++
++import { Buffer } from 'node:buffer'
++import { randomUUID } from 'node:crypto'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { PassThrough, Writable } from 'node:stream'
++import type { CubeSandboxRuntime } from '@deepseek-ai/dsh-cubesandbox'
++import type { Sandbox } from '@deepseek-ai/dsh-cubesandbox'
++import type {
++  SubprocessCollect,
++  SubprocessHandle,
++  SubprocessOutcome,
++  SubprocessOutputMode,
++  SubprocessSpawnSpec,
++} from '@deepseek-ai/dsh-subprocess'
++import { CubeSandboxOutputReader } from './output.ts'
++import {
++  SIGNAL_SIGKILL,
++  SIGNAL_SIGTERM,
++  extractExitCode,
++  sendProcessInput,
++  sendProcessSignal,
++  startCommandProcess,
++} from './envd.ts'
++import type { ProcessEvent, StartedProcess } from './envd.ts'
++
++function isCollect(mode: SubprocessOutputMode): mode is SubprocessCollect {
++  return mode !== 'pipe' && mode !== 'inherit'
++}
++
++function hasSpill(mode: SubprocessOutputMode): mode is SubprocessCollect & { spill: { maxBytes: number } } {
++  return isCollect(mode) && mode.spill !== undefined
++}
++
++function delay(ms: number): Promise<void> {
++  return new Promise(resolve => setTimeout(resolve, ms))
++}
++
++/** Writable that forwards to envd stdin once the process pid is known. */
++class DeferredStdin extends Writable {
++  constructor(private readonly ready: Promise<{ sandbox: Sandbox; pid: number }>) {
++    super({ decodeStrings: true })
++  }
++
++  override _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
++    void this.ready.then(({ sandbox, pid }) => sendProcessInput(sandbox, pid, chunk)).then(
++      () => { callback() },
++      (error: unknown) => { callback(error instanceof Error ? error : new Error(String(error))) },
++    )
++  }
++}
++
++/**
++ * A managed CubeSandbox command handle. Streams begin flowing as soon as envd
++ * publishes the pid; collected readers stay queryable after exit.
++ */
++export class CubeSandboxSubprocessHandle implements SubprocessHandle {
++  readonly stdin: Writable | undefined
++  readonly stdout: PassThrough | undefined
++  readonly stderr: PassThrough | undefined
++  readonly collected: SubprocessHandle['collected']
++  readonly done: Promise<SubprocessOutcome>
++
++  private readonly stdoutReader: CubeSandboxOutputReader | undefined
++  private readonly stderrReader: CubeSandboxOutputReader | undefined
++  private readonly readyState = Promise.withResolvers<{ sandbox: Sandbox; pid: number }>()
++  private remotePid = -1
++  private remoteSandbox: Sandbox | undefined
++  private terminationSignal: NodeJS.Signals | null = null
++  private terminateRequested = false
++  private exited = false
++  private started: StartedProcess | undefined
++
++  /**
++   * @param runtime - Shared CubeSandbox sandbox owner.
++   * @param spec - Fully resolved subprocess request.
++   */
++  constructor(
++    private readonly runtime: CubeSandboxRuntime,
++    private readonly spec: SubprocessSpawnSpec,
++  ) {
++    const outMode = spec.stdio.stdout
++    const errMode = spec.stdio.stderr
++    this.stdout = outMode === 'pipe' ? new PassThrough() : undefined
++    this.stderr = errMode === 'pipe' ? new PassThrough() : undefined
++    this.stdoutReader = isCollect(outMode) ? this.makeReader(outMode) : undefined
++    this.stderrReader = isCollect(errMode) ? this.makeReader(errMode) : undefined
++    this.collected = {
++      ...(this.stdoutReader !== undefined ? { stdout: this.stdoutReader } : {}),
++      ...(this.stderrReader !== undefined ? { stderr: this.stderrReader } : {}),
++    }
++    this.stdin = spec.stdio.stdin === 'pipe' ? new DeferredStdin(this.readyState.promise) : undefined
++    void this.readyState.promise.catch(() => {})
++    spec.signal?.addEventListener('abort', this.onAbort, { once: true })
++    this.done = this.run()
++    void this.done.catch(() => {})
++    if (spec.signal?.aborted === true) this.terminate()
++  }
++
++  /** Remote process id; `-1` before publication or after a spawn failure. */
++  get pid(): number {
++    return this.remotePid
++  }
++
++  /** @inheritdoc */
++  terminate(): void {
++    if (this.terminateRequested || this.exited) return
++    this.terminateRequested = true
++    this.terminationSignal = 'SIGTERM'
++    void this.escalate()
++  }
++
++  /** @inheritdoc */
++  async waitForExit(signal?: AbortSignal): Promise<boolean> {
++    if (this.exited) return true
++    if (signal?.aborted === true) return false
++    return new Promise<boolean>((resolve) => {
++      const onAbort = (): void => { cleanup(); resolve(false) }
++      const cleanup = (): void => { signal?.removeEventListener('abort', onAbort) }
++      signal?.addEventListener('abort', onAbort, { once: true })
++      void this.done.then(
++        () => { cleanup(); resolve(true) },
++        () => { cleanup(); resolve(true) },
++      )
++    })
++  }
++
++  private readonly onAbort = (): void => { this.terminate() }
++
++  private makeReader(mode: SubprocessCollect): CubeSandboxOutputReader {
++    const spillPath = hasSpill(mode)
++      ? join(tmpdir(), `dsh-cubesandbox-${randomUUID()}.spill`)
++      : undefined
++    return new CubeSandboxOutputReader(mode.maxBytes, mode.spill?.maxBytes, spillPath)
++  }
++
++  private async run(): Promise<SubprocessOutcome> {
++    let sandbox: Sandbox
++    try {
++      sandbox = await this.runtime.getSandbox()
++    } catch (error: unknown) {
++      this.readyState.reject(error instanceof Error ? error : new Error(String(error)))
++      this.finalizeStreams()
++      throw error
++    }
++    this.remoteSandbox = sandbox
++    try {
++      // The spec's abort signal is handled via terminate() (graceful
++      // SIGTERM→grace→SIGKILL through envd), not by aborting the HTTP stream,
++      // so it is deliberately not forwarded to the Start request.
++      const started = await startCommandProcess(sandbox, {
++        argv: this.spec.argv,
++        cwd: this.spec.cwd,
++        envs: this.mergedEnv(),
++        stdin: this.spec.stdio.stdin !== 'ignore',
++      })
++      this.started = started
++      // pid resolves once the consume loop below reaches the start frame; wire
++      // readyState and batch stdin to it WITHOUT awaiting here, so the stream is
++      // pumped immediately (an early await would let the gateway buffer the
++      // first frame to the read deadline — the HTTP 504 this design avoids).
++      void started.pid.then(
++        (pid) => {
++          this.remotePid = pid
++          this.readyState.resolve({ sandbox, pid })
++          void this.writeBatchStdin(sandbox, pid)
++        },
++        () => undefined,
++      )
++      const outcome = await this.consume(started)
++      return outcome
++    } catch (error: unknown) {
++      this.readyState.reject(error instanceof Error ? error : new Error(String(error)))
++      // A termination request that raced startup is a normal SIGTERM outcome.
++      if (this.terminateRequested) return { exitCode: null, signal: this.terminationSignal ?? 'SIGTERM' }
++      throw error
++    } finally {
++      this.exited = true
++      this.spec.signal?.removeEventListener('abort', this.onAbort)
++      this.finalizeStreams()
++    }
++  }
++
++  private async consume(started: StartedProcess): Promise<SubprocessOutcome> {
++    let end: NonNullable<ProcessEvent['end']> | undefined
++    for await (const event of started.events) {
++      const data = event.data
++      if (data?.stdout) this.emit('stdout', Buffer.from(data.stdout, 'base64'))
++      if (data?.stderr) this.emit('stderr', Buffer.from(data.stderr, 'base64'))
++      if (event.end !== undefined && event.end !== null) end = event.end
++    }
++    if (end === undefined) {
++      if (this.terminateRequested) return { exitCode: null, signal: this.terminationSignal ?? 'SIGTERM' }
++      throw new Error('subprocess-cubesandbox: process stream ended without an end event')
++    }
++    if (end.error && extractExitCode(end) === null) {
++      // envd reports signal-kills as `error: "signal: killed"` with no code.
++      if (this.terminationSignal !== null) return { exitCode: null, signal: this.terminationSignal }
++      throw new Error(`subprocess-cubesandbox: process failed: ${end.error}`)
++    }
++    const exitCode = extractExitCode(end)
++    if (this.terminationSignal !== null && exitCode === null) {
++      return { exitCode: null, signal: this.terminationSignal }
++    }
++    return { exitCode: exitCode ?? 0, signal: null }
++  }
++
++  private emit(stream: 'stdout' | 'stderr', bytes: Buffer): void {
++    const reader = stream === 'stdout' ? this.stdoutReader : this.stderrReader
++    reader?.push(bytes)
++    const mode = stream === 'stdout' ? this.spec.stdio.stdout : this.spec.stdio.stderr
++    const pipe = stream === 'stdout' ? this.stdout : this.stderr
++    if (pipe !== undefined && !pipe.destroyed) pipe.write(bytes)
++    else if (mode === 'inherit') (stream === 'stdout' ? process.stdout : process.stderr).write(bytes)
++  }
++
++  private mergedEnv(): Record<string, string> {
++    // envd starts `/bin/bash -l -c`, whose login profile provides PATH/HOME.
++    // Explicit spec entries layer on top; an `undefined` tombstone is dropped.
++    const env: Record<string, string> = {}
++    for (const [key, value] of Object.entries(this.spec.env ?? {})) {
++      if (value !== undefined) env[key] = value
++    }
++    return env
++  }
++
++  private async writeBatchStdin(sandbox: Sandbox, pid: number): Promise<void> {
++    const stdin = this.spec.stdio.stdin
++    if (typeof stdin !== 'object') return
++    try {
++      await sendProcessInput(sandbox, pid, Buffer.from(stdin.data, 'utf8'))
++    } catch {
++      // Batch stdin is best-effort; exit and output remain authoritative.
++    }
++  }
++
++  private async escalate(): Promise<void> {
++    // pid may still be pending (it resolves on the start frame). Wait briefly
++    // for it so a fast terminate() does not silently skip signalling; if the
++    // process never started, readyState rejects and there is nothing to signal.
++    if (this.remotePid <= 0 && !this.exited) {
++      const ready = await Promise.race([
++        this.readyState.promise.then(v => v, () => undefined),
++        delay(Math.min(2000, Math.max(1, this.spec.graceMs))).then(() => undefined),
++      ])
++      if (ready !== undefined) this.remotePid = ready.pid
++    }
++    const sandbox = this.remoteSandbox
++    const pid = this.remotePid
++    if (sandbox === undefined || pid <= 0) return
++    this.stdout?.destroy()
++    this.stderr?.destroy()
++    try {
++      await sendProcessSignal(sandbox, pid, SIGNAL_SIGTERM)
++    } catch {
++      // Delivery failure cannot prove exit; the SIGKILL below still owns it.
++    }
++    const deadline = Date.now() + this.spec.graceMs
++    while (!this.exited && Date.now() < deadline) {
++      await delay(Math.min(50, Math.max(1, deadline - Date.now())))
++    }
++    if (this.exited) return
++    this.terminationSignal = 'SIGKILL'
++    try {
++      await sendProcessSignal(sandbox, pid, SIGNAL_SIGKILL)
++    } catch {
++      // The end event, not the signal self-report, proves cleanup.
++    }
++  }
++
++  private finalizeStreams(): void {
++    this.stdoutReader?.finish()
++    this.stderrReader?.finish()
++    if (this.stdout !== undefined && !this.stdout.destroyed) this.stdout.end()
++    if (this.stderr !== undefined && !this.stderr.destroyed) this.stderr.end()
++    void this.started?.events.return(undefined).catch(() => undefined)
++  }
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/src/terminal.ts b/packages/cubesandbox/subprocess-cubesandbox/src/terminal.ts
+new file mode 100644
+index 0000000000..da9511d8a7
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/src/terminal.ts
+@@ -0,0 +1,286 @@
++/**
++ * CubeSandbox PTY allocation for the subprocess terminal primitive. envd's PTY
++ * runs a fixed interactive login `bash`, so the requested argv is launched by
++ * writing an `exec` line after a private output marker delimits the bootstrap
++ * banner from the child's own output.
++ *
++ * The PtyHandle async-iterates its output stream exactly once: a single
++ * background reader is the sole consumer, publishing bootstrap readiness and
++ * the exit outcome through resolvers so nothing else re-consumes the stream.
++ *
++ * Foreground-group inspection and signalling run ordinary `ps`/`kill` control
++ * commands through the shared sandbox `commands.run`. As with the ordinary
++ * process handle, cleanup is best-effort tree-wide: envd exposes pid-scoped
++ * control, so surviving descendants are documented provider limits.
++ * @module @deepseek-ai/dsh-subprocess-cubesandbox/terminal
++ */
++
++import { Buffer } from 'node:buffer'
++import { randomUUID } from 'node:crypto'
++import { PassThrough } from 'node:stream'
++import {
++  cubeControlEnvs,
++  quoteCubeShellArg,
++} from '@deepseek-ai/dsh-cubesandbox'
++import type { PtyHandle, Sandbox } from '@deepseek-ai/dsh-cubesandbox'
++import type {
++  SubprocessOutcome,
++  SubprocessTerminalForeground,
++  SubprocessTerminalHandle,
++  SubprocessTerminalSignal,
++  SubprocessTerminalSpawnSpec,
++} from '@deepseek-ai/dsh-subprocess'
++
++const SIGNAL_NUMBER: Record<SubprocessTerminalSignal, number> = {
++  SIGHUP: 1,
++  SIGINT: 2,
++  SIGKILL: 9,
++  SIGTERM: 15,
++  SIGTSTP: 20,
++}
++
++function delay(ms: number): Promise<void> {
++  return new Promise(resolve => setTimeout(resolve, ms))
++}
++
++function parsePositiveId(value: string, message: string): number {
++  const raw = value.trim()
++  const id = Number(raw)
++  if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(id)) throw new Error(message)
++  return id
++}
++
++/**
++ * Sole consumer of one PtyHandle stream. Delimits the bootstrap banner at a
++ * private marker, forwards subsequent output to `output`, and resolves
++ * `ready`/`exit` for the handle to await.
++ */
++class PtyReader {
++  readonly ready: Promise<void>
++  readonly exit: Promise<number>
++
++  private readonly readyState = Promise.withResolvers<void>()
++  private readonly exitState = Promise.withResolvers<number>()
++  private pending = Buffer.alloc(0)
++  private published = false
++
++  constructor(
++    private readonly marker: Buffer,
++    private readonly handle: PtyHandle,
++    private readonly output: PassThrough,
++  ) {
++    this.ready = this.readyState.promise
++    this.exit = this.exitState.promise
++    void this.exit.catch(() => {})
++    void this.run()
++  }
++
++  private async run(): Promise<void> {
++    try {
++      for await (const chunk of this.handle) this.push(chunk)
++      const exitCode = this.handle.exitCode
++      const error = this.handle.error
++      this.readyState.reject(new Error('subprocess-cubesandbox: terminal exited before publishing its output boundary'))
++      if (error) this.exitState.reject(new Error(`subprocess-cubesandbox: terminal error: ${error}`))
++      else this.exitState.resolve(exitCode ?? 0)
++    } catch (error: unknown) {
++      const wrapped = error instanceof Error ? error : new Error(String(error))
++      this.readyState.reject(wrapped)
++      this.exitState.reject(wrapped)
++    } finally {
++      if (!this.output.destroyed) this.output.end()
++    }
++  }
++
++  private push(data: Uint8Array): void {
++    if (this.published) {
++      this.write(data)
++      return
++    }
++    const combined = Buffer.concat([this.pending, Buffer.from(data)])
++    const markerOffset = combined.indexOf(this.marker)
++    if (markerOffset < 0) {
++      const retained = Math.min(combined.length, this.marker.length - 1)
++      this.pending = Buffer.from(combined.subarray(combined.length - retained))
++      return
++    }
++    this.published = true
++    this.pending = Buffer.alloc(0)
++    this.readyState.resolve()
++    this.write(combined.subarray(markerOffset + this.marker.length))
++  }
++
++  private write(data: Uint8Array): void {
++    if (data.length > 0 && !this.output.destroyed) this.output.write(data)
++  }
++}
++
++/** One CubeSandbox PTY session projected onto the subprocess terminal seam. */
++export class CubeSandboxTerminalHandle implements SubprocessTerminalHandle {
++  readonly pid: number
++  readonly done: Promise<SubprocessOutcome>
++
++  private exited = false
++  private cleanup: Promise<void> | undefined
++  private terminationSignal: NodeJS.Signals | null = null
++
++  constructor(
++    private readonly sandbox: Sandbox,
++    private readonly handle: PtyHandle,
++    readonly output: PassThrough,
++    exit: Promise<number>,
++    private readonly graceMs: number,
++  ) {
++    this.pid = handle.pid
++    this.done = this.settle(exit)
++  }
++
++  /** @inheritdoc */
++  async write(data: string): Promise<void> {
++    if (this.exited) throw new Error('subprocess-cubesandbox: terminal process has exited')
++    await this.handle.sendStdin(Buffer.from(data, 'utf8'))
++  }
++
++  /** @inheritdoc */
++  async inspectForeground(): Promise<SubprocessTerminalForeground | undefined> {
++    try {
++      const result = await this.sandbox.commands.run(
++        `ps -o tpgid= -p ${this.pid}`,
++        { envs: cubeControlEnvs() },
++      )
++      if (result.exitCode !== 0) return undefined
++      return {
++        processGroupId: parsePositiveId(
++          result.stdout,
++          `subprocess-cubesandbox: cannot resolve foreground process group for terminal ${this.pid}`,
++        ),
++        // envd exposes the process table but not the /proc access needed to
++        // prove a specific syscall is blocked on fd 0.
++        inputWaiting: false,
++      }
++    } catch {
++      if (this.exited) return undefined
++      throw new Error(`subprocess-cubesandbox: cannot inspect foreground for terminal ${this.pid}`)
++    }
++  }
++
++  /** @inheritdoc */
++  async signalForeground(signal: SubprocessTerminalSignal): Promise<number> {
++    const foreground = await this.inspectForeground()
++    if (foreground === undefined) {
++      throw new Error(`subprocess-cubesandbox: cannot resolve foreground process group for terminal ${this.pid}`)
++    }
++    if (signal === 'SIGKILL' && foreground.processGroupId === this.pid) {
++      throw new Error('subprocess-cubesandbox: refusing to SIGKILL the terminal shell; terminate the terminal session instead')
++    }
++    const result = await this.sandbox.commands.run(
++      `kill -${SIGNAL_NUMBER[signal]} -- -${foreground.processGroupId}`,
++      { envs: cubeControlEnvs() },
++    )
++    if (result.exitCode !== 0) {
++      throw new Error(result.stderr || `subprocess-cubesandbox: kill failed with exit ${result.exitCode}`)
++    }
++    return foreground.processGroupId
++  }
++
++  /** @inheritdoc */
++  terminate(): Promise<void> {
++    if (this.cleanup !== undefined) return this.cleanup
++    const cleanup = this.closeOnce()
++    this.cleanup = cleanup
++    void cleanup.catch(() => { this.cleanup = undefined })
++    return cleanup
++  }
++
++  private async settle(exit: Promise<number>): Promise<SubprocessOutcome> {
++    try {
++      const exitCode = await exit
++      if (this.terminationSignal !== null) return { exitCode: null, signal: this.terminationSignal }
++      return { exitCode, signal: null }
++    } catch (error: unknown) {
++      if (this.terminationSignal !== null) return { exitCode: null, signal: this.terminationSignal }
++      throw error instanceof Error ? error : new Error(String(error))
++    } finally {
++      this.exited = true
++    }
++  }
++
++  private async closeOnce(): Promise<void> {
++    if (this.exited) return
++    this.terminationSignal = 'SIGTERM'
++    // envd's PtyHandle.kill sends SIGKILL to the shell; deliver a graceful
++    // SIGTERM to the session first, then let kill() force the rest.
++    try {
++      await this.sandbox.commands.run(
++        `kill -${SIGNAL_NUMBER.SIGTERM} -- -${this.pid}`,
++        { envs: cubeControlEnvs() },
++      )
++    } catch {
++      // A failed TERM cannot prove exit; the forced kill below still owns it.
++    }
++    const deadline = Date.now() + this.graceMs
++    while (!this.exited && Date.now() < deadline) {
++      await delay(Math.min(50, Math.max(1, deadline - Date.now())))
++    }
++    if (!this.exited) {
++      this.terminationSignal = 'SIGKILL'
++      try {
++        await this.handle.kill()
++      } catch {
++        // The done outcome, not the kill self-report, proves quiescence.
++      }
++      await Promise.race([this.done.catch(() => undefined), delay(this.graceMs)])
++    }
++  }
++}
++
++/**
++ * Allocate a CubeSandbox PTY, launch the requested argv inside it, and return
++ * only after the private runner has published readiness.
++ * @param sandbox - Live CubeSandbox SDK handle.
++ * @param spec - Fully specified terminal-process request.
++ * @returns the live terminal handle.
++ */
++export async function spawnCubeSandboxTerminal(
++  sandbox: Sandbox,
++  spec: SubprocessTerminalSpawnSpec,
++): Promise<CubeSandboxTerminalHandle> {
++  spec.signal?.throwIfAborted()
++  const program = spec.argv[0]
++  if (program === undefined || program.length === 0) {
++    throw new Error('subprocess-cubesandbox: terminal argv must contain a program')
++  }
++  const marker = Buffer.from(`dsh-cubesandbox-bootstrap:${randomUUID()}`)
++  const output = new PassThrough()
++
++  const envs: Record<string, string> = {}
++  for (const [key, value] of Object.entries(spec.env ?? {})) {
++    if (value !== undefined) envs[key] = value
++  }
++
++  const handle = await sandbox.pty.create(
++    { rows: spec.rows, cols: spec.cols },
++    { cwd: spec.cwd, envs, timeoutMs: 0 },
++  )
++  try {
++    spec.signal?.throwIfAborted()
++    if (!Number.isSafeInteger(handle.pid) || handle.pid <= 0) {
++      throw new Error(`subprocess-cubesandbox: envd returned invalid terminal pid ${handle.pid}`)
++    }
++    const reader = new PtyReader(marker, handle, output)
++    // Print the marker, then exec the requested program in place of the shell.
++    const argv = spec.argv.map(quoteCubeShellArg).join(' ')
++    const command = `printf %s ${quoteCubeShellArg(marker.toString('utf8'))}; exec ${argv}\r`
++    await handle.sendStdin(command)
++    await reader.ready
++    return new CubeSandboxTerminalHandle(sandbox, handle, output, reader.exit, spec.graceMs)
++  } catch (error: unknown) {
++    output.destroy()
++    try {
++      await handle.kill()
++    } catch {
++      // Best-effort rollback; sandbox expiry is the final guarantee.
++    }
++    throw error
++  }
++}
+diff --git a/packages/cubesandbox/subprocess-cubesandbox/tsconfig.json b/packages/cubesandbox/subprocess-cubesandbox/tsconfig.json
+new file mode 100644
+index 0000000000..9a9a351277
+--- /dev/null
++++ b/packages/cubesandbox/subprocess-cubesandbox/tsconfig.json
+@@ -0,0 +1,30 @@
++{
++  "extends": "../../../tsconfig.base.json",
++  "compilerOptions": {
++    "rootDir": "src",
++    "outDir": "lib/types"
++  },
++  "include": [
++    "src"
++  ],
++  "references": [
++    {
++      "path": "../../../vendor/cordis"
++    },
++    {
++      "path": "../../../vendor/cosmokit"
++    },
++    {
++      "path": "../../subprocess/subprocess"
++    },
++    {
++      "path": "../../runtime-diagnostics/invariants"
++    },
++    {
++      "path": "../../util/timeout"
++    },
++    {
++      "path": "../cubesandbox"
++    }
++  ]
++}
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index bcc517d651..5ce15246dc 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -9,7 +9,7 @@ overrides:
+   '@deepseek-ai/schemastery': link:vendor/schemastery
+ 
+ patchedDependencies:
+-  node-pty@1.2.0-beta.15: b40ae545608897914bd25fb009c97eeac478c34e8a910298ddcb01b746534bb0
++  node-pty@1.1.0: 7a0c04f1f49d798a9ffe2f7f414c01064a44ca2489772d0c3e1235ab336755e6
+ 
+ importers:
+ 
+@@ -790,9 +790,6 @@ importers:
+       '@deepseek-ai/dsh-agent-loop-testkit':
+         specifier: workspace:^
+         version: link:../../test-support/agent-loop-testkit
+-      '@deepseek-ai/dsh-attachment':
+-        specifier: workspace:^
+-        version: link:../../attachment/attachment
+       '@deepseek-ai/dsh-invariants':
+         specifier: workspace:^
+         version: link:../../runtime-diagnostics/invariants
+@@ -3699,6 +3696,65 @@ importers:
+         specifier: workspace:^
+         version: link:../../util/launch-environment
+ 
++  packages/cubesandbox/cubesandbox:
++    dependencies:
++      '@cubesandbox/sdk':
++        specifier: file:../../../../CubeSandbox/sdk/node
++        version: file:../CubeSandbox/sdk/node
++      '@deepseek-ai/schemastery':
++        specifier: link:../../../vendor/schemastery
++        version: link:../../../vendor/schemastery
++    devDependencies:
++      '@deepseek-ai/cordis':
++        specifier: workspace:^
++        version: link:../../../vendor/cordis
++      '@deepseek-ai/dsh-invariants':
++        specifier: workspace:^
++        version: link:../../runtime-diagnostics/invariants
++      '@deepseek-ai/dsh-loader-smoke':
++        specifier: workspace:^
++        version: link:../../test-support/loader-smoke
++
++  packages/cubesandbox/fs-cubesandbox:
++    devDependencies:
++      '@deepseek-ai/cordis':
++        specifier: workspace:^
++        version: link:../../../vendor/cordis
++      '@deepseek-ai/dsh-cubesandbox':
++        specifier: workspace:^
++        version: link:../cubesandbox
++      '@deepseek-ai/dsh-fs':
++        specifier: workspace:^
++        version: link:../../fs/fs
++      '@deepseek-ai/dsh-invariants':
++        specifier: workspace:^
++        version: link:../../runtime-diagnostics/invariants
++
++  packages/cubesandbox/subprocess-cubesandbox:
++    dependencies:
++      undici:
++        specifier: ^6.19.8
++        version: 6.28.0
++    devDependencies:
++      '@deepseek-ai/cordis':
++        specifier: workspace:^
++        version: link:../../../vendor/cordis
++      '@deepseek-ai/dsh-cubesandbox':
++        specifier: workspace:^
++        version: link:../cubesandbox
++      '@deepseek-ai/dsh-invariants':
++        specifier: workspace:^
++        version: link:../../runtime-diagnostics/invariants
++      '@deepseek-ai/dsh-loader-smoke':
++        specifier: workspace:^
++        version: link:../../test-support/loader-smoke
++      '@deepseek-ai/dsh-subprocess':
++        specifier: workspace:^
++        version: link:../../subprocess/subprocess
++      '@deepseek-ai/dsh-timeout':
++        specifier: workspace:^
++        version: link:../../util/timeout
++
+   packages/e2b/e2b:
+     dependencies:
+       '@deepseek-ai/schemastery':
+@@ -5488,12 +5544,6 @@ importers:
+       '@deepseek-ai/cordis':
+         specifier: workspace:^
+         version: link:../../../vendor/cordis
+-      '@deepseek-ai/dsh-attachment':
+-        specifier: workspace:^
+-        version: link:../../attachment/attachment
+-      '@deepseek-ai/dsh-attachment-local':
+-        specifier: workspace:^
+-        version: link:../../attachment/attachment-local
+       '@deepseek-ai/dsh-invariants':
+         specifier: workspace:^
+         version: link:../../runtime-diagnostics/invariants
+@@ -7502,8 +7552,8 @@ importers:
+   packages/subprocess/subprocess-local:
+     dependencies:
+       node-pty:
+-        specifier: 1.2.0-beta.15
+-        version: 1.2.0-beta.15(patch_hash=b40ae545608897914bd25fb009c97eeac478c34e8a910298ddcb01b746534bb0)
++        specifier: ^1.1.0
++        version: 1.1.0(patch_hash=7a0c04f1f49d798a9ffe2f7f414c01064a44ca2489772d0c3e1235ab336755e6)
+     devDependencies:
+       '@deepseek-ai/cordis':
+         specifier: workspace:^
+@@ -9238,6 +9288,10 @@ packages:
+     resolution: {integrity: sha512-QxULHAm7cNu72w97JUNCBFODFaXpbDg+dP8b/oWFAZ2MTRppA3U00Y2L1HqaS4J6yBqxwa/Y3nMBaxVKbB/NsA==}
+     engines: {node: '>=20.19.0'}
+ 
++  '@cubesandbox/sdk@file:../CubeSandbox/sdk/node':
++    resolution: {directory: ../CubeSandbox/sdk/node, type: directory}
++    engines: {node: '>=18'}
++
+   '@docsearch/css@3.8.2':
+     resolution: {integrity: sha512-y05ayQFyUmCXze79+56v/4HpycYF3uFqB78pLPrSV5ZKAlDuIAAJNhaRi8tTdRNXh05yxX/TyNnzD6LwSM89vQ==}
+ 
+@@ -13173,8 +13227,8 @@ packages:
+     resolution: {integrity: sha512-dRB78srN/l6gqWulah9SrxeYnxeddIG30+GOqK/9OlLVyLg3HPnr6SqOWTWOXKRwC2eGYCkZ59NNuSgvSrpgOA==}
+     engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
+ 
+-  node-pty@1.2.0-beta.15:
+-    resolution: {integrity: sha512-vORSzHXi4Ofl7HemVWpuudLqCPdaQb4LfpRCUpE5HPxhp4JYscl8zZwxh11p26v2wvW24WMwnMfLjhRLixrfxA==}
++  node-pty@1.1.0:
++    resolution: {integrity: sha512-20JqtutY6JPXTUnL0ij1uad7Qe1baT46lyolh2sSENDd4sTzKZ4nmAFkeAARDKwmlLjPx6XKRlwRUxwjOy+lUg==}
+ 
+   node-releases@2.0.51:
+     resolution: {integrity: sha512-wRNIrw4DmVLKQlbgOMdkMx27Wrpzes2hh5Jtbi2bjPd+4wJstWIqP5A+lscnqbm0xxmT5Bpg8Lec5ItEBwx6BQ==}
+@@ -13878,6 +13932,10 @@ packages:
+   undici-types@8.3.0:
+     resolution: {integrity: sha512-j375ScV60dom+YkPFIfTLcOiPxkN/buHz5GobjLhixFuANaNs3C9l4GmrWqejgXWJ7BbJcFYpTEUkS1Ge8bpZQ==}
+ 
++  undici@6.28.0:
++    resolution: {integrity: sha512-LIY910g9TI13YS95lrMFrs8Rm/u/irgHeTWoKCoteeJ04CUJ92eEfj0rVn+7VKMPBpUPiUoBKfhNyLI23EE/KA==}
++    engines: {node: '>=18.17'}
++
+   undici@7.28.0:
+     resolution: {integrity: sha512-cRZYrTDwWznlnRiPjggAGxZXanty6M8RV1ff8Wm4LWXBp7/IG8v5DnOm74DtUBp9OONpK75YlPnIjQqX0dBDtA==}
+     engines: {node: '>=20.18.1'}
+@@ -14866,6 +14924,10 @@ snapshots:
+ 
+   '@csstools/css-tokenizer@4.0.0': {}
+ 
++  '@cubesandbox/sdk@file:../CubeSandbox/sdk/node':
++    dependencies:
++      undici: 6.28.0
++
+   '@docsearch/css@3.8.2': {}
+ 
+   '@docsearch/js@3.8.2(@algolia/client-search@5.55.2)(@types/react@18.3.31)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(search-insights@2.17.3)':
+@@ -18597,7 +18659,7 @@ snapshots:
+       fetch-blob: 3.2.0
+       formdata-polyfill: 4.0.10
+ 
+-  node-pty@1.2.0-beta.15(patch_hash=b40ae545608897914bd25fb009c97eeac478c34e8a910298ddcb01b746534bb0):
++  node-pty@1.1.0(patch_hash=7a0c04f1f49d798a9ffe2f7f414c01064a44ca2489772d0c3e1235ab336755e6):
+     dependencies:
+       node-addon-api: 7.1.1
+ 
+@@ -19405,6 +19467,8 @@ snapshots:
+ 
+   undici-types@8.3.0: {}
+ 
++  undici@6.28.0: {}
++
+   undici@7.28.0: {}
+ 
+   unicorn-magic@0.3.0: {}
+diff --git a/tsconfig.base.json b/tsconfig.base.json
+index 16d69db6db..9ad983834e 100644
+--- a/tsconfig.base.json
++++ b/tsconfig.base.json
+@@ -104,6 +104,7 @@
+         "./packages/shell/*/src/invariant.ts",
+         "./packages/subprocess/*/src/invariant.ts",
+         "./packages/e2b/*/src/invariant.ts",
++        "./packages/cubesandbox/*/src/invariant.ts",
+         "./packages/code-runtime/*/src/invariant.ts",
+         "./packages/fs/*/src/invariant.ts",
+         "./packages/skill/*/src/invariant.ts",
+@@ -233,6 +234,7 @@
+         "./packages/terminal/*/src",
+         "./packages/subprocess/*/src",
+         "./packages/e2b/*/src",
++        "./packages/cubesandbox/*/src",
+         "./packages/code-runtime/*/src",
+         "./packages/fs/*/src",
+         "./packages/lsp/*/src",
+diff --git a/tsconfig.host.json b/tsconfig.host.json
+index 459036247a..963de4ed65 100644
+--- a/tsconfig.host.json
++++ b/tsconfig.host.json
+@@ -216,6 +216,9 @@
+     { "path": "./packages/fs/fs" },
+     { "path": "./packages/fs/fs-local" },
+     { "path": "./packages/e2b/fs-e2b" },
++    { "path": "./packages/cubesandbox/cubesandbox" },
++    { "path": "./packages/cubesandbox/fs-cubesandbox" },
++    { "path": "./packages/cubesandbox/subprocess-cubesandbox" },
+     { "path": "./packages/fs/fs-observation-policy" },
+     { "path": "./packages/fs/fs-sandbox" },
+     { "path": "./packages/fs/tool-fs" },

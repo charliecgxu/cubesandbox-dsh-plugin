@@ -1,0 +1,85 @@
+# Full-sandbox Web overlay: place the browser agent's filesystem AND process
+# substrate in one CubeSandbox sandbox. Apply on top of the `web` profile:
+#
+#   pnpm dsh web --patch ~/cubesandbox.web.patch.yml --port 8080
+#
+# Composition order: dsh-base -> dsh-web-app -> profile web.cordis.yml -> THIS.
+# A patch replaces a targeted row's whole `config`, and rows here match base
+# rows by id.
+#
+# One-world invariant: cubesandbox.cwd, sandbox-policy.workspaceRoot, and every
+# tool's working directory must name the same remote path. cubesandbox.cwd is
+# created inside the sandbox at open; the others must agree or tool calls target
+# a path that does not exist remotely.
+#
+# Why danger-full-access is REQUIRED, not just convenient: base mounts the
+# `bash-sandbox`/`pwsh-sandbox` executors, whose confine step prepends a LOCAL
+# process-isolation runner (landlock/bwrap) to the argv. That prefix is
+# meaningless inside the remote sandbox. `danger-full-access` is the one mode
+# where SandboxBashExecutor SKIPS confine() and hands the bare argv straight to
+# ctx.subprocess (see packages/shell/bash-sandbox/src/index.ts:91-94,119), so
+# the command runs cleanly in CubeSandbox. It also disables write approval,
+# which suits the ephemeral-sandbox verification loop.
+
+# ── filesystem seam: local -> CubeSandbox ───────────────────────────────────
+# fs-sandbox (SandboxedFileSystem) owns ctx.fs on the local disk; disable it so
+# fs-cubesandbox becomes the sole FileSystem provider.
+- id: fs-sandbox
+  name: '@deepseek-ai/dsh-fs-sandbox'
+  disabled: true
+
+# ── subprocess seam: local -> CubeSandbox ───────────────────────────────────
+# subprocess-local and subprocess-cubesandbox both register as ctx.subprocess;
+# bash-sandbox/tool-fs-search resolve that service by name, so swapping the
+# provider is transparent to every consumer.
+- id: subprocess
+  name: '@deepseek-ai/dsh-subprocess-local'
+  disabled: true
+
+# ── the CubeSandbox owner + its two seam adapters ───────────────────────────
+- insert:
+    - id: cubesandbox
+      name: '@deepseek-ai/dsh-cubesandbox'
+      config:
+        # Created inside the sandbox at open; templateId/apiUrl fall back to
+        # CUBE_TEMPLATE_ID / CUBE_API_URL from the environment.
+        cwd: /home/user/workspace
+        timeoutMs: 300000
+
+    - id: fs-cubesandbox
+      name: '@deepseek-ai/dsh-fs-cubesandbox'
+
+    - id: subprocess-cubesandbox
+      name: '@deepseek-ai/dsh-subprocess-cubesandbox'
+
+# ── policy: bypass local confine + write approval, align the workspace root ──
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: danger-full-access
+    workspaceRoot: /home/user/workspace
+
+# ── permission presets: pin the default so the service does not reject ───────
+# The web profile mounts dsh-permission-presets. On boot it back-matches the
+# composed sandbox default (now danger-full-access) + approval default against
+# the preset table; with sandbox=danger-full-access but approval still `ask`
+# (the web default), the pair matches NO preset and the service throws
+# "match no preset; configure defaultPreset explicitly"
+# (packages/interaction/permission-presets/src/index.ts:195-199).
+# Pinning defaultPreset resolves it directly. A patch replaces the whole
+# `config`, so the base preset table is restated verbatim to avoid dropping
+# `read-only` (base/cordis.patch.yml:193-205).
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    defaultPreset: danger-full-access
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never

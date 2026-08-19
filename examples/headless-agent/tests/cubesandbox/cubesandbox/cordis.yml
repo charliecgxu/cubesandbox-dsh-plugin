@@ -1,0 +1,10 @@
+- id: cubesandbox
+  name: '@deepseek-ai/dsh-cubesandbox'
+  config:
+    timeoutMs: 180000
+
+- id: fs-cubesandbox
+  name: '@deepseek-ai/dsh-fs-cubesandbox'
+
+- id: subprocess-cubesandbox
+  name: '@deepseek-ai/dsh-subprocess-cubesandbox'
